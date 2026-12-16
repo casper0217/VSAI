@@ -1,0 +1,47 @@
+# Local Python environment and generated caches
+/.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Local secrets and lab account settings
+.env
+.env.*
+!.env.example
+/.aws/
+/.agents/
+/.codex/
+*.pem
+*.key
+*.p12
+*.pfx
+*.har
+/roles.json
+/roles_*.json
+
+# Runtime logs, generated evidence, and evaluation records
+/logs/
+/reports/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+
+# Downloaded knowledge sources and local model cache
+/data/kb/
+/data/models/
+*.onnx
+*.safetensors
+
+# Local refactor archives and temporary backups
+*.tar.gz
+*.bak
+
+# Generated dependencies and build output
+node_modules/
+dist/
+*.tsbuildinfo

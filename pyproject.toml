@@ -1,0 +1,29 @@
+[project]
+name = "vsai"
+version = "0.4.2"
+description = "VSAI / ACIP — AI-assisted web security assessment, evidence verification, and Arena research platform"
+requires-python = ">=3.11"
+dependencies = [
+    "httpx>=0.27.0",
+    "beautifulsoup4>=4.12.0",
+    "pydantic>=2.7.0",
+    "openai>=1.30.0",
+    "python-dotenv>=1.0.0",
+    "numpy>=2.0.0",
+    "faiss-cpu>=1.10.0",
+    "rank-bm25>=0.2.2",
+    "fastembed>=0.6.0",
+    "onnxruntime>=1.20.0",
+    "fastapi>=0.115.0",
+    "uvicorn>=0.30.0",
+    "playwright>=1.48.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]

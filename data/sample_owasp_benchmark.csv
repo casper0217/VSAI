@@ -1,0 +1,9 @@
+# test name, category, real vulnerability, cwe
+BenchmarkTest00001,pathtraver,true,22
+BenchmarkTest00002,pathtraver,false,22
+BenchmarkTest00003,sqli,true,89
+BenchmarkTest00004,sqli,false,89
+BenchmarkTest00005,xss,true,79
+BenchmarkTest00006,xss,false,79
+BenchmarkTest00007,cmdi,true,78
+BenchmarkTest00008,cmdi,false,78

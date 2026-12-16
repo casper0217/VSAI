@@ -1,0 +1,12 @@
+{
+  "name": "vsai-stack-c-meeting-rooms-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "VSAI v4.3 Stack C (React+TS + Express + SQLite) normal-business Meeting Room Booking & Approval backend",
+  "main": "server.mjs",
+  "dependencies": {
+    "cookie-parser": "^1.4.7",
+    "express": "^4.21.0"
+  }
+}
