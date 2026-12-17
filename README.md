@@ -26,17 +26,17 @@
 ```mermaid
 flowchart TD
     subgraph Arena["Arena · 취약점 생성 · 탐색 · 고도화 루프"]
-        A["출제 LLM / 환경 생성<br/>다양한 프레임워크 기반 취약 웹 앱"] --> B["정답(취약점·원인) 분리 보관"]
-        A --> C["관측 · 트래픽 수집<br/>API/Path · HTTP Req/Res · DevTools"]
-        C --> D["풀이 LLM 에이전트<br/>취약점 추론 · PoC 및 근거 도출"]
+        A["출제 LLM · 다양한 프레임워크 취약 웹 앱"] --> B["정답 및 원인 분리 보관"]
+        A --> C["웹 관측 수집 · API · HTTP · DevTools"]
+        C --> D["풀이 LLM 에이전트 · 취약점 및 PoC 추론"]
         D --> E["독립 채점 및 검증"]
         B --> E
-        E -->|"피드백 루프<br/>RAG·모듈 보강 / 오픈웨이트 RL·파인튜닝"| D
+        E -->|RAG 보강 · RL 파인튜닝 피드백| D
     end
 
-    D -.->|"검증된 모델 · 파이프라인 적용"| V["VSAI · 타깃 웹 보안 진단"]
+    D -.->|검증된 모델 및 파이프라인 적용| V["VSAI · 타깃 웹 보안 진단"]
     V --> U["이용자 · 취약점 요약 · PoC · 대응 방안"]
-    V --> T["레드팀(공격·확장) · 블루팀(탐지·패치) 고도화"]
+    V --> T["레드팀 공격 확장 · 블루팀 탐지 패치"]
 
     classDef core fill:#D7F6EE,stroke:#087969,color:#103D34
     classDef key fill:#E9EEFF,stroke:#627ABC,color:#263E76
