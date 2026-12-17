@@ -3,20 +3,60 @@
 </p>
 
 <p align="center">
-  <a href="README.md">한국어</a> · <strong>English</strong>　│　<a href="site/index.html">Interactive overview</a> · <a href="VSAI_ARCHITECTURE.md">Architecture</a> · <a href="PROJECT_STATUS.md">Research log</a> · <a href="VSAI_PLAN.md">Roadmap</a>
+  <a href="README.md">한국어</a> · <strong>English</strong>　│　<a href="https://vsai-evidence.rubyatoll64.chatgpt.site/">Interactive demo</a> · <a href="VSAI_ARCHITECTURE.md">Architecture</a> · <a href="PROJECT_STATUS.md">Research log</a> · <a href="VSAI_PLAN.md">Roadmap</a>
 </p>
 
-# VSAI · Verifying AI judgments about web security
+# VSAI · AI agent for web security assessment
 
-A booking page says “Approved.” **Who approved the request, and what did the server actually save?** VSAI compares browser and HTTP observations with audit events, stored business state and official rules. It also evaluates whether a model can withhold judgment when evidence runs out.
+**VSAI** aims to support authorized assessments across web frameworks. The goal is to give users a concise account of the issue, the affected feature, the evidence and the proposed fix. Red and blue teams can then review the same records when checking the result.
 
-In the v4.3 booking study, all **89 request IDs** matched the audit log on each of three web stacks. In a separate study, adding verified experience left the corrected score unchanged at **8/10**.
+**Arena** is the research platform behind VSAI. Can a model make sound judgments in unfamiliar environments? When performance improves, did the model learn, or did it receive better context?
 
-## Explore the project
+> **v4.3 · In development** — We reproduced one workflow across three synthetic apps and separately measured the effect of past examples on LLM answers. Neither study establishes better performance on unseen applications or continuous learning by the solver.
 
-Open [site/index.html](site/index.html) in a browser after cloning the repository. GitHub displays its source. The Korean-language page runs locally without a build, API key or model download. Step through a synthetic booking, then switch between automatic scores, manually reviewed scores and input tokens from the study.
+## Project design
 
-## How evidence reaches a decision
+The long-term design gives separate roles to a model that creates synthetic applications and tasks, a solver that never sees the answer key, and an independent grader. The solver cannot certify its own answer.
+
+```mermaid
+flowchart TD
+    subgraph Arena["Arena · Research and evaluation"]
+        A["Task author · Synthetic apps and cases"] --> B["Task and answer review"]
+        B --> C["Task and observations"]
+        B --> D["Held-back answers and evidence"]
+        C --> E["Solver · Answer and supporting evidence"]
+        E --> F["Independent grading"]
+        D --> F
+        F --> G["Compare correct answers, errors and abstentions"]
+    end
+    G -.->|Only after validation| V["VSAI · Web security assessment"]
+    V --> U["Users · Findings and remediation"]
+    V --> T["Red and blue teams · Review evidence and fixes"]
+    classDef core fill:#D7F6EE,stroke:#087969,color:#103D34
+    classDef key fill:#E9EEFF,stroke:#627ABC,color:#263E76
+    class F,V core
+    class D key
+```
+
+The dotted connection represents planned product integration. The current apps are research fixtures. End-to-end generation of arbitrary web stacks and sustained improvement of the solver remain unverified.
+
+## What changes between experiments
+
+| Research direction | What changes | Current evidence |
+| --- | --- | --- |
+| Retrieval and experience memory | Context supplied to the same model | Adding examples left the corrected score unchanged on the ten tasks below. |
+| CPU classifiers | Parameters of a small auxiliary model | Training and checkpoint reload were verified locally. The solver LLM weights stayed fixed. |
+| Fine-tuning or reinforcement learning for open-weight models | The solver's weights or policy | A research goal. Learning to select experiments in simulation is a separate result. |
+
+With limited compute, retrieval and small auxiliary models can be evaluated separately. Better answers with extra context alone do not demonstrate that the solver learned.
+
+## Implemented components and studies
+
+[Workflow demo](https://vsai-evidence.rubyatoll64.chatgpt.site/#process) · [LLM comparison](https://vsai-evidence.rubyatoll64.chatgpt.site/#results) · [Offline review example](https://vsai-evidence.rubyatoll64.chatgpt.site/#research)
+
+For offline viewing, open [site/index.html](site/index.html) in a browser after cloning the repository. The studies below measure workflow consistency and the effect of past examples.
+
+The **offline report reviewer** is one supporting component. If a booking was saved but the approval record is missing, it withholds judgment. A rejection for that same booking and time contradicts a claim of approval.
 
 | Component | What it checks |
 | --- | --- |
