@@ -12,31 +12,13 @@
 
 **Arena** is the research platform behind VSAI. Can a model make sound judgments in unfamiliar environments? When performance improves, did the model learn, or did it receive better context?
 
-> **v4.3 · In development** — We reproduced one workflow across three synthetic apps and separately measured the effect of past examples on LLM answers. Neither study establishes better performance on unseen applications or continuous learning by the solver.
+> **v4.3 study results** — We reproduced one workflow across three synthetic apps and separately measured the effect of past examples on LLM answers. Neither study establishes better performance on unseen applications or continuous learning by the solver.
 
-## Project design
+## v5.0 project design
 
 The long-term design gives separate roles to a model that creates synthetic applications and tasks, a solver that never sees the answer key, and an independent grader. The solver cannot certify its own answer.
 
-```mermaid
-flowchart TD
-    subgraph Arena["Arena · Research and evaluation"]
-        A["Task author · Synthetic apps and cases"] --> B["Task and answer review"]
-        B --> C["Task and observations"]
-        B --> D["Held-back answers and evidence"]
-        C --> E["Solver · Answer and supporting evidence"]
-        E --> F["Independent grading"]
-        D --> F
-        F --> G["Compare correct answers, errors and abstentions"]
-    end
-    G -.->|Only after validation| V["VSAI · Web security assessment"]
-    V --> U["Users · Findings and remediation"]
-    V --> T["Red and blue teams · Review evidence and fixes"]
-    classDef core fill:#D7F6EE,stroke:#087969,color:#103D34
-    classDef key fill:#E9EEFF,stroke:#627ABC,color:#263E76
-    class F,V core
-    class D key
-```
+[![Arena separates solver input from the answer key used for independent grading. The v5.0 design proposes bringing validated results into VSAI.](docs/assets/arena-en.png)](docs/assets/arena-en.png)
 
 The dotted connection represents planned product integration. The current apps are research fixtures. End-to-end generation of arbitrary web stacks and sustained improvement of the solver remain unverified.
 
