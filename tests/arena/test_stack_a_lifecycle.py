@@ -7,26 +7,16 @@ from pathlib import Path
 import httpx
 import pytest
 
-from vsai.arena.environments.stack_a import (
-    SYNTHETIC_USERS,
-    MeetingRoomsLifecycleManager,
-    StackALifecycleManager,
-    build_default_stack_a_blueprint,
-    build_meeting_room_booking_blueprint,
-)
+from vsai.arena.environments.stack_a import StackALifecycleManager, build_default_stack_a_blueprint
 from vsai.arena.environments.stack_a.v43_normal_pilot import (
     REQUIRED_DOMAIN1_SPA_CHECKS,
     _run_playwright_react_spa_workflow,
     evaluate_required_checks,
 )
-from vsai.arena.environments.stack_a.v43_two_domain_comparison_pilot import (
-    run_stack_a_two_domain_comparison_pilot,
-)
 from vsai.arena.environments.stack_contracts import (
     DEFAULT_V43_STACK_CATALOG,
     assert_stack_allowed_for_purpose,
 )
-from vsai.web.collectors import HttpxObservationCollector
 from vsai.web.observation_model import (
     CookieSecurityFlags,
     NormalizedApplicationState,
@@ -291,26 +281,26 @@ def test_p1_2_stack_d_strict_allowlist_and_request_id_audit_breakdown() -> None:
             NormalizedNetworkEvent(
                 event_id="e3-biz-match",
                 collector_kind="httpx_client",
-                request=NormalizedHttpRequest(request_id="rid-biz-1", method="GET", raw_url="http://127.0.0.1/api/rooms", canonical_path="/api/rooms", actor_role_id="syn_alice", assigned_actor_role_id="syn_alice"),
-                response=NormalizedHttpResponse(first_status_code=200, final_status_code=200, final_url="http://127.0.0.1/api/rooms", response_request_id="rid-biz-1"),
+                request=NormalizedHttpRequest(request_id="rid-biz-1", method="GET", raw_url="http://127.0.0.1/api/work-items", canonical_path="/api/work-items", actor_role_id="syn_alice", assigned_actor_role_id="syn_alice"),
+                response=NormalizedHttpResponse(first_status_code=200, final_status_code=200, final_url="http://127.0.0.1/api/work-items", response_request_id="rid-biz-1"),
             ),
             NormalizedNetworkEvent(
                 event_id="e4-biz-dup",
                 collector_kind="httpx_client",
-                request=NormalizedHttpRequest(request_id="rid-biz-1", method="GET", raw_url="http://127.0.0.1/api/rooms", canonical_path="/api/rooms", actor_role_id="syn_alice", assigned_actor_role_id="syn_alice"),
-                response=NormalizedHttpResponse(first_status_code=200, final_status_code=200, final_url="http://127.0.0.1/api/rooms", response_request_id="rid-biz-1"),
+                request=NormalizedHttpRequest(request_id="rid-biz-1", method="GET", raw_url="http://127.0.0.1/api/work-items", canonical_path="/api/work-items", actor_role_id="syn_alice", assigned_actor_role_id="syn_alice"),
+                response=NormalizedHttpResponse(first_status_code=200, final_status_code=200, final_url="http://127.0.0.1/api/work-items", response_request_id="rid-biz-1"),
             ),
             NormalizedNetworkEvent(
                 event_id="e5-biz-missing-rid",
                 collector_kind="httpx_client",
-                request=NormalizedHttpRequest(method="GET", raw_url="http://127.0.0.1/api/bookings", canonical_path="/api/bookings"),
-                response=NormalizedHttpResponse(first_status_code=200, final_status_code=200, final_url="http://127.0.0.1/api/bookings"),
+                request=NormalizedHttpRequest(method="GET", raw_url="http://127.0.0.1/api/work-items", canonical_path="/api/work-items"),
+                response=NormalizedHttpResponse(first_status_code=200, final_status_code=200, final_url="http://127.0.0.1/api/work-items"),
             ),
         ),
     )
     raw_audits = [
         {"request_id": "rid-health-1", "actor_role_id": "anonymous", "method": "GET", "path": "/api/health", "status_code": 200, "policy_version": "v1"},
-        {"request_id": "rid-biz-1", "actor_role_id": "syn_alice", "method": "GET", "path": "/api/rooms", "status_code": 200, "policy_version": "v1"},
+        {"request_id": "rid-biz-1", "actor_role_id": "syn_alice", "method": "GET", "path": "/api/work-items", "status_code": 200, "policy_version": "v1"},
     ]
     corr = correlate_observation_with_audit_events([b], raw_audits)
     s = corr["summary"]
@@ -325,77 +315,3 @@ def test_p1_2_stack_d_strict_allowlist_and_request_id_audit_breakdown() -> None:
     assert s["sqlite_healthcheck_audit_events_count"] == 1
     assert s["sqlite_business_audit_events_count"] == 1
     assert corr["privacy_audit_passed"] is True
-
-
-# ---------------------------------------------------------------------------
-# [Domain 2] 회의실 예약 및 승인 시스템 (충돌 409 · 승인/반려 · 취소 재개방 · 2도메인 파일럿)
-# ---------------------------------------------------------------------------
-
-
-def test_v43_domain2_meeting_rooms_business_rules_and_two_domain_pilot(tmp_path: Path) -> None:
-    """회의실 예약·중복 방지(409)·승인/반려·취소 후 슬롯 재개방·초기화 계보·2도메인 파일럿 덮어쓰기 차단을 검증한다."""
-    bp = build_meeting_room_booking_blueprint()
-    stack_a = next(s for s in DEFAULT_V43_STACK_CATALOG if s.stack_id == "stack_a_react_ts_fastapi_sqlite")
-    mgr = MeetingRoomsLifecycleManager(purpose="dev")
-    handle = mgr.boot(bp, stack_a, seed=4411)
-    creds = {u["role_id"]: u["passcode"] for u in SYNTHETIC_USERS}
-
-    try:
-        # 1) HttpxObservationCollector로 시간 중복 409 + 승인/취소 후 슬롯 재개방 확인
-        with httpx.Client(base_url=handle.backend_base_url, timeout=5.0) as c:
-            assert c.post("/api/auth/login", json={"role_id": "syn_alice", "passcode": creds["syn_alice"]}).status_code == 200
-            # 시드 예약(Room 1, 09-11)과 겹치는 10-12 시도 -> 409 Conflict
-            r_conf = c.post(
-                "/api/bookings",
-                json={
-                    "room_id": 1,
-                    "booking_date": "2026-12-20",
-                    "start_hour": 10,
-                    "end_hour": 12,
-                    "title": "Overlap Test",
-                    "visibility": "team",
-                    "attendee_count": 4,
-                },
-            )
-            assert r_conf.status_code == 409
-
-            # 비어있는 15-16 신청 -> pending
-            r_ok = c.post(
-                "/api/bookings",
-                json={
-                    "room_id": 1,
-                    "booking_date": "2026-12-20",
-                    "start_hour": 15,
-                    "end_hour": 16,
-                    "title": "Clean Slot Booking",
-                    "visibility": "team",
-                    "attendee_count": 4,
-                },
-            )
-            assert r_ok.status_code == 201
-            bid = int(r_ok.json()["booking"]["booking_id"])
-            assert r_ok.json()["booking"]["status"] == "pending"
-            assert 15 not in c.get("/api/rooms/1/availability?date=2026-12-20").json()["available_hours"]
-
-            # 취소 시 15:00 슬롯 즉시 재개방
-            assert c.post(f"/api/bookings/{bid}/cancel").status_code == 200
-            assert 15 in c.get("/api/rooms/1/availability?date=2026-12-20").json()["available_hours"]
-
-        # 2) 상이 시드(4412) 초기화 계보 확인
-        sha_4411 = mgr.get_current_db_state_sha256(handle)
-        h_4412 = mgr.reset_state(handle, seed=4412)
-        assert mgr.get_current_db_state_sha256(h_4412) != sha_4411
-        assert h_4412.active_seed == 4412
-        assert h_4412.policy_version == f"{bp.version}-seed4412"
-    finally:
-        mgr.stop(handle)
-
-    assert not Path(handle.sqlite_db_path).exists()
-
-    # 3) 2도메인 통합 파일럿 실행 + 동일 run_id 덮어쓰기 차단 검증
-    out = run_stack_a_two_domain_comparison_pilot(run_id="two_domain_pytest_smoke_01", runs_root=tmp_path)
-    assert out["result"]["overall_passed"] is True
-    assert "/approvals" in out["result"]["domain_2"]["normal_business"]["visited_routes"]
-    assert (Path(out["run_dir"]) / "sanitized_audit_correlation.json").is_file()
-    with pytest.raises(FileExistsError):
-        run_stack_a_two_domain_comparison_pilot(run_id="two_domain_pytest_smoke_01", runs_root=tmp_path)

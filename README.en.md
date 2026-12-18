@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <a href="README.md">한국어</a> · <strong>English</strong>　│　<a href="https://vsai-evidence.rubyatoll64.chatgpt.site/">Interactive demo</a> · <a href="VSAI_ARCHITECTURE.md">Architecture</a> · <a href="PROJECT_STATUS.md">Research log</a> · <a href="VSAI_PLAN.md">Roadmap</a>
+  <a href="README.md">한국어</a> · <strong>English</strong>　│　<a href="VSAI_ARCHITECTURE.md">Architecture</a> · <a href="PROJECT_STATUS.md">Research log</a> · <a href="VSAI_PLAN.md">Roadmap</a>
 </p>
 
 # VSAI · AI agent for web security assessment
@@ -38,11 +38,7 @@ With limited compute, retrieval and small auxiliary models can be evaluated sepa
 
 ## Implemented components and studies
 
-[Workflow demo](https://vsai-evidence.rubyatoll64.chatgpt.site/#process) · [LLM comparison](https://vsai-evidence.rubyatoll64.chatgpt.site/#results) · [Offline review example](https://vsai-evidence.rubyatoll64.chatgpt.site/#research)
-
 For offline viewing, open [site/index.html](site/index.html) in a browser after cloning the repository. The studies below measure workflow consistency and the effect of past examples.
-
-The **offline report reviewer** is one supporting component. If a booking was saved but the approval record is missing, it withholds judgment. A rejection for that same booking and time contradicts a claim of approval.
 
 | Component | What it checks |
 | --- | --- |
@@ -54,7 +50,7 @@ A confirmed judgment requires original evidence, a decision rule and independent
 
 ## Do different implementations leave consistent records?
 
-The same meeting-room booking moved through pending, approved and cancelled states on three applications. All three used SQLite.
+In v4.3 we compared request IDs against server audit logs across three SQLite applications. The table preserves the results of that study. The comparison apps have been retired.
 
 | Stack | Frontend | Backend | HTTP checks | Browser checks | Matched requests |
 | :--- | :--- | :--- | ---: | ---: | ---: |
@@ -62,7 +58,7 @@ The same meeting-room booking moved through pending, approved and cancelled stat
 | B | Vue | FastAPI | 26/26 | 12/12 | 89/89 |
 | C | React | Express | 26/26 | 12/12 | 89/89 |
 
-The final business records matched after excluding creation and update timestamps. This measures consistency on a normal booking workflow. Stack D remained held out. [Run 09ac8f](PROJECT_STATUS.md)
+The final business records matched after excluding creation and update timestamps. Stack D remained held out. [Run 09ac8f](PROJECT_STATUS.md)
 
 ## Does verified experience improve judgment?
 

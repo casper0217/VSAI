@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  <strong>한국어</strong> · <a href="README.en.md">English</a> │ <a href="https://vsai-evidence.rubyatoll64.chatgpt.site/">실험 데모</a> · <a href="VSAI_ARCHITECTURE.md">아키텍처</a> · <a href="PROJECT_STATUS.md">실험 기록</a> · <a href="VSAI_PLAN.md">로드맵</a>
+  <strong>한국어</strong> · <a href="README.en.md">English</a> │ <a href="VSAI_ARCHITECTURE.md">아키텍처</a> · <a href="PROJECT_STATUS.md">실험 기록</a> · <a href="VSAI_PLAN.md">로드맵</a>
 </p>
 
 # VSAI · AI 웹 보안 진단 에이전트
@@ -46,11 +46,9 @@
 <a id="preview"></a>
 ## 현재 구현과 기반 실험
 
-[합성 앱 데모](https://vsai-evidence.rubyatoll64.chatgpt.site/#process) · [LLM 조건별 결과](https://vsai-evidence.rubyatoll64.chatgpt.site/#results) · [오프라인 기록 비교 예시](https://vsai-evidence.rubyatoll64.chatgpt.site/#research)
-
 오프라인에서는 저장소의 [site/index.html](site/index.html)을 브라우저로 연다. 본격적인 취약점 출제·풀이 및 RL 고도화에 앞서, 먼저 **① 서로 다른 프레임워크에서도 동일한 웹 관측 신호가 누락 없이 수집되는지(실험 1)**와 **② RAG·과거 경험 메모리가 실제로 LLM의 판단 정확도를 높이는지(실험 2)**부터 검증했다.
 
-**보고서 검토 도구**는 풀이 에이전트가 낸 진단 결과의 근거를 다시 검증하는 하위 모듈이다. 예를 들어 예약이 저장됐다는 기록만 있으면 승인 여부는 보류하고, 같은 시점에 최종 반려된 기록이 있다면 승인 주장과 모순된다고 표시한다. LLM 설명과 검색한 과거 사례는 참고 자료로만 사용하며, 보안 이슈를 확정하려면 원본 관측 증거와 적용 가능한 규칙, 독립 검토가 필요하다.
+**보고서 검토 도구**는 풀이 에이전트가 낸 진단 결과의 근거를 다시 검증하는 하위 모듈이다. LLM 설명과 검색한 과거 사례는 참고 자료로만 사용하며, 보안 이슈를 확정하려면 원본 관측 증거와 적용 가능한 규칙, 독립 검토가 필요하다.
 
 | 구현 | 코드에서 확인할 내용 |
 | --- | --- |
@@ -60,7 +58,7 @@
 
 ## 실험 1 · 프레임워크가 달라도 같은 관측 기록이 남을까?
 
-다양한 프레임워크를 대상으로 진단하려면, 구현 스택이 달라져도 수집기가 동일한 관측 신호를 뽑아낼 수 있어야 한다. 이를 검증하기 위해 회의실 예약이 **승인 대기 → 승인 완료 → 취소**로 바뀌는 업무를 세 스택의 앱에서 실행하고, 서버 감사 기록과 수집기 관측 기록 간의 누락·불일치를 모두 확인했다.
+v4.3에서는 세 가지 기술 조합으로 같은 작업을 실행하고 수집한 요청 ID를 서버 감사 기록과 대조했다. 아래 수치는 당시 실험 결과이며 비교용 앱은 저장소에서 제거했다.
 
 | 스택 | 프런트엔드 | 백엔드 | HTTP 검사 | 화면 검사 | 요청 ID 일치 |
 | :--- | :--- | :--- | ---: | ---: | ---: |

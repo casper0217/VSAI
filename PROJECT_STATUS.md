@@ -21,7 +21,7 @@
 
 ## 2. 현재 개발 단계
 - **현재 단계:** **1단계 — v4.3 `da083d` 독립 검증 후속 보완(`P0-1~P0-3`, `P1-1~P1-3`) + 56건 오프라인 재채점(`1b9bec`) + 공식 업무 규칙 vs 검증 경험 A/B/C/D 4조건 유료 LLM(`gpt-6-luna`) 효용성 재검증(`ba9551`) 완료 (Stack D 평가 전용 격리 유지)**
-- **최신 Stack A / B / C 3중 비교 실측:** `reports/runs/stack_abc_v43_pilot_20261216T075853Z_09ac8f/` (동일 회의실 도메인 `seed=4401`/`alt=4402`, Stack A React+FastAPI / Stack B Vue+FastAPI / Stack C React+Express 전원 `overall_passed=True`, HTTP 필수 `26/26`, SPA 필수 `12/12`, 양방향 요청 ID `89/89`(`obs_only=0`, `sql_only=0`), 사용자 불일치 `0/0`, 초기 논리 DB SHA-256 `c826cf57b0f4c125...` 및 최종 논리 DB SHA-256 `a96cc253d241db6b...` 3스택 100% 일치, 유료 API `0회`)
+- **과거 Stack A / B / C 비교 실측:** `reports/runs/stack_abc_v43_pilot_20261216T075853Z_09ac8f/` (동일 업무 `seed=4401`/`alt=4402`, Stack A React+FastAPI / Stack B Vue+FastAPI / Stack C React+Express 전원 `overall_passed=True`, HTTP 필수 `26/26`, SPA 필수 `12/12`, 양방향 요청 ID `89/89`(`obs_only=0`, `sql_only=0`), 사용자 불일치 `0/0`, 초기 논리 DB SHA-256 `c826cf57b0f4c125...` 및 최종 논리 DB SHA-256 `a96cc253d241db6b...` 3스택 100% 일치, 유료 API `0회`)
 - **최신 `da083d` 56건 일관 오프라인 재채점 (유료 API `0회`):** `reports/runs/da083d_rescore_v43_20261216T093447Z_1b9bec/`
   - **P0-1 입력 정합 기준(`official_rule_provided=False`) 50건 재채점:** `B_llm_alone` `7/10`, `D_stage1_real_exp_rag` `10/10`, `F_stage1_real_sqlite` `8/10`, `D_stage2_real_exp_rag` `5/10`, `F_stage2_real_sqlite` `6/10` (과제 10건: 관측 단독 확정 2 · 공식 규칙 필요 6 · 필수 보류 2).
   - **P1-1 5분류 Test 3B(6건) 분리 재채점:** 기존 정책 가정 기준 `D_injected_distractor_only` `0/3 → 1/3`(`배제후정답 1/3`, `불필요보류 2/3`, `간섭오류 0/3`), `D_injected_distractor_with_real_exp` `0/3 → 0/3`(`불필요보류 3/3`, `간섭오류 0/3`); 입력 정합 기준 `2/3` 및 `1/3`(전원 보류=100% 배제 착시 제거).
@@ -49,7 +49,7 @@
 | **Arena 조합형 출제·반사실·실제 Shrinking** | `검증 완료 (회귀 범위)` | ✅ | ✅ | ⏳ 논리 다양성만 (RL 일반화 미입증) | 선언 외 추가 변경 차단(`clean`/`no-op`/`declared multi`/`undeclared extra` 4대 대조군) 및 정답 `None`/토큰·분할 불일치 차단 보완 완료. **단, 단일 요인 반사실 `8/8` 중복은 회귀 평가 전용(일반화 미주장)** | `tests/test_v43_stack_a_and_acceptance_fixes.py`, `reports/runs/arena_v41_reliability_pilot_20261216T033142Z_678a3a/report.md` |
 | **Arena 판단 정책·RL (`vsai/learning`)** | `검증 완료 (효과 미입증)` | ✅ | ✅ | ❌ **RL 순우위 미달** | 빈 Train/Eval·잘못된 정답 연결 시 훈련 `0`회 차단 검증. 현 2-bit Bandit은 외부 테이블(`q_sum`/`q_cnt`) 갱신에 그치며 모델 가중치 학습 없음·고정 규칙 대비 순우위 미달 | `tests/test_v43_stack_a_and_acceptance_fixes.py` |
 | **Arena 독립 방어 평가 (`vsai/defense`)** | `검증 완료` | ✅ | ✅ | ✅ (결함차단 6/6 · 과잉차단 0%) | `team_shared` vs `org_shared` 분리 + 4필드 감사 일치(`DF0~DF5` `6/6`). 독립 SOC 연동·방어 RL 미구현 | `vsai/arena/defense_evaluator.py` |
-| **다중 기술 스택 합성 웹 환경 (v4.3)** | `Stack A·B·C 검증 완료 (Stack D 평가 전용 미실행)` | ✅ Stack A(2도메인) + Stack B(Vue+FastAPI) + Stack C(React+Express) (`D` 격리 유지) | ✅ Stack A·B·C 정상 업무 및 최종 논리 DB 동일성 | ⏳ 정상 업무 3스택 이식성 한정 (취약점 탐지·일반화 미입증) | Stack A(`React+FastAPI`), Stack B(`Vue+FastAPI`), Stack C(`React+Express` + `node:sqlite`) 3스택 모두 HTTP `26/26`, SPA `12/12`, 양방향 요청 ID `89/89`, 초기/최종 논리 DB SHA-256 100% 일치 검증 완료. **미구현:** 취약점 주입/방어 시나리오 결합, Stack D(`Vue+Express+SQLite`, 최종 일반화 평가 전용 격리 유지) | `vsai/arena/environments/stack_{a,b,c}/`, `reports/runs/stack_abc_v43_pilot_20261216T075853Z_09ac8f/report.md` |
+| **합성 웹 환경 (v4.3)** | 과거 비교 실험 완료 | Stack A 팀 업무 포털과 공통 런타임 유지 | Stack A·B·C의 최종 논리 DB 일치 | 정상 업무 이식성에 한정 | 비교용 앱과 실행기를 제거했다. Stack D는 평가 전용으로 유지한다. | `vsai/arena/environments/stack_a/`, 실험 기록 `09ac8f` |
 | **적응형 커리큘럼 · 모델 가중치 학습(SFT/DPO/LoRA/RL)** | `미구현` | ❌ | ❌ | ❌ | 현재 노트북(Intel Core Ultra 7 258V, 30GiB RAM, NVIDIA GPU/CUDA 없음)에서 대형 LLM 직접 학습 불가; 실제 Fine-tuning·GPU 임대 보류 | `VSAI_PLAN.md §4.5` |
 
 ---
@@ -60,7 +60,7 @@
 - [x] **[3-1 양방향 요청 ID 완전성]** `correlate_observation_with_audit_events` 및 `evaluate_domain_verification_gate`에 `observed_only_business_request_ids_count`·`sqlite_only_business_request_ids_count`·`bidirectional_completeness_passed`를 도입. 승인 관측 1건 누락(`88/89`) 부정 대조군에서 `overall_passed=False` 차단 검증.
 - [x] **[3-2 필수 HTTP·SPA 업무 검사 키 집합 강제]** 도메인 1(`19`키)·도메인 2(`26`키) 필수 HTTP 키 및 SPA 필수 키를 선언·강제해 `26→25(25/25)` 축소 및 빈 입력 시 `overall_passed=False` 차단 검증.
 - [x] **[3-3 빈 상태 전이 차단 및 최종 논리 DB 동일성]** `compute_sqlite_logical_business_state`(명시적 타임스탬프 열 `updated_at_utc`/`created_at_utc`만 제외·사유 기록)와 `evaluate_stacks_logical_equivalence`를 도입해 빈 `playwright_status_trace={}` 동시 통과 및 최종 DB 상태 불일치를 차단.
-- [x] **[Stack C 구현 및 Stack A/B/C 3중 비교]** `vsai/arena/environments/stack_c/meeting_rooms/`(Node.js Express + 내장 `node:sqlite`, `948줄`)에 Stack A React+TS 프론트엔드 번들을 100% 재사용해 Stack A/B/C 3중 비교 실측(`stack_abc_v43_pilot_20261216T075853Z_09ac8f`) 완료(초기·최종 논리 DB SHA-256 3스택 완전 일치, Stack D 평가 전용 격리 유지).
+- [x] **[v4.3 비교 기록]** `09ac8f`에서 Stack A/B/C의 초기·최종 논리 DB 해시가 일치했다. 비교용 앱은 실험 종료 후 제거했다.
 - [x] **[3계층 메모리 + 실제 유료 LLM 7개 비교군(A~G) 실측]** `VerifiedExperienceStore` SQLite 영속·메타데이터 14종·폐기/수정·자기확정/PII 차단 구현, `SemanticMemory`/`EpisodicMemory`/`WorkingMemory` 분리 및 `ArenaKnowledgeBridge` 연결 완료. 소유자 승인 실제 `gpt-6-luna` 72회 호출로 A~G 7개 비교군 실측(`llm_memory_v43_pilot_20261216T080805Z_404521`) 완료.
 
 - [x] **[v4.3 `da083d` 후속 보완 6건 + A/B/C/D 공식 규칙 vs 경험 실측]** P0-1 답변 가능성 4분류 검증 및 `da083d` 56건 오프라인 재채점(`1b9bec`), P0-2 개별 원자적 사실 누락 fail-closed 차단·실제 8건 재감사, P0-3 `EpisodicMemory.retrieve_rag` 범위 필터 분리, P1-1 5분류 간섭/보류 지표, P1-2 규칙 기반 한국어 사실·환각 스크리너(한계 명시), P1-3 `TransportCountingHttpxTransport` 와이어 HTTP 계측/강제 상한, 및 A/B/C/D 4조건 유료 LLM 실측(`ba9551`, `41` 와이어 전송 / `0` SDK 재시도) 완료.
@@ -74,7 +74,7 @@
 ---
 
 ## 5. 다음 단계 계획
-1. **v4.3 후속 / v4.4 준비 — 다중 도메인·취약점/방어 시나리오 결합 및 대규모 메모리 검증:** Stack A·B·C 정상 업무 앱에 선언형 접근통제/상태 전이 결함·방어 변형을 결합하고, SQLite 구조화 조회(`F`)를 저복잡도 기본선으로 삼아 대규모 미사용 과제에서 경험 RAG(`D`)의 순효용을 재검증(Stack D는 최종 평가 전용 격리 유지).
+1. **v4.3 실험 정리** — 비교 결과와 공통 코드는 유지하고, 삭제된 앱을 사용하는 실험은 종료했다.
 2. **v4.4 — Track A 관측 조건부 정책 학습 & 외부 정책/메모리 비교:** 외부 소형 분류기/관측 조건부 정책을 공정 고정 규칙과 오프라인 `SIMULATION`에서 비교(실제 Fine-tuning·GPU 임대는 별도 승인 전 보류).
 3. **v4.5 — 최종 제품 통합 및 미사용 승인 웹 앱 검증:** 동결 정책 + 정렬 `2,883`-카탈로그 Hybrid RAG + 검증 경험 메모리를 `vsai/main.py`와 `vsai/dashboard`에 연결해 종합 제품 효과 입증.
 

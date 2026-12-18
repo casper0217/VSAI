@@ -1,22 +1,13 @@
 from __future__ import annotations
 
 import copy
-from pathlib import Path
-
-import httpx
-import pytest
 
 from vsai.arena.environments.stack_a import (
     StackALifecycleManager,
     build_default_stack_a_blueprint,
-    build_meeting_room_booking_blueprint,
     evaluate_domain_verification_gate,
 )
-from vsai.arena.environments.stack_a.meeting_rooms import MeetingRoomsLifecycleManager
 from vsai.arena.environments.stack_a.v43_normal_pilot import _run_playwright_react_spa_workflow
-from vsai.arena.environments.stack_a.v43_two_domain_comparison_pilot import _run_domain2_playwright_workflow
-from vsai.arena.environments.stack_b.meeting_rooms import StackBMeetingRoomsLifecycleManager
-from vsai.arena.environments.stack_b.v43_stack_a_vs_b_pilot import run_stack_a_vs_b_meeting_rooms_pilot
 from vsai.arena.environments.stack_contracts import DEFAULT_V43_STACK_CATALOG
 from vsai.web.collectors import _resolve_request_and_next_actor
 from vsai.web.observation_model import (
@@ -29,56 +20,15 @@ from vsai.web.observation_model import (
 
 
 # ---------------------------------------------------------------------------
-# [P0-1] 관측 사용자 정확성 — 사용자 전환 / 단일 사용자 / UNKNOWN 폴백 회귀 테스트
+# [P0-1] 관측 사용자 정확성 — 단일 사용자 / UNKNOWN 폴백 회귀 테스트
 # ---------------------------------------------------------------------------
 
 
-def test_p0_1_observed_actor_with_user_switching_single_user_and_unknown_fallback() -> None:
-    """사용자 전환 업무(syn_alice -> syn_carol -> syn_alice), 단일 사용자 업무, UNKNOWN 폴백을 검증한다."""
+def test_p0_1_observed_actor_single_user_and_unknown_fallback() -> None:
+    """단일 사용자 업무, UNKNOWN 폴백을 검증한다."""
     stack_a = next(s for s in DEFAULT_V43_STACK_CATALOG if s.stack_id == "stack_a_react_ts_fastapi_sqlite")
 
-    # 1) 사용자 전환이 있는 정상 업무 (회의실 예약·승인: syn_alice <-> syn_carol)
-    bp_rooms = build_meeting_room_booking_blueprint()
-    mgr2 = MeetingRoomsLifecycleManager(purpose="dev")
-    h2 = mgr2.boot(bp_rooms, stack_a, seed=4421)
-    try:
-        pw_sum, pw_bundle = _run_domain2_playwright_workflow(
-            h2.frontend_base_url,
-            h2.sqlite_db_path,
-            bp_rooms.blueprint_id,
-            h2.policy_version,
-        )
-        assert pw_sum["all_passed"] is True
-
-        # 승인 API 호출의 실제 관측 주체가 syn_carol이어야 함 (최초 배정 사용자 syn_alice와 분리)
-        decision_events = [
-            e for e in pw_bundle.network_events if e.request.canonical_path.endswith("/decision")
-        ]
-        assert len(decision_events) == 1
-        assert decision_events[0].request.actor_role_id == "syn_carol"
-        assert decision_events[0].request.assigned_actor_role_id == "syn_alice"
-
-        # 화면 상태 스냅샷에서도 syn_carol 구간이 syn_carol로, 로그인 전/로그아웃 후는 anonymous로 기록
-        carol_states = [s for s in pw_bundle.application_states if s.actor_role_id == "syn_carol"]
-        alice_states = [s for s in pw_bundle.application_states if s.actor_role_id == "syn_alice"]
-        anon_states = [s for s in pw_bundle.application_states if s.actor_role_id == "anonymous"]
-        assert len(carol_states) >= 2
-        assert len(alice_states) >= 3
-        assert len(anon_states) >= 2
-
-        # SQLite 감사 로그와 대조 시 사용자 불일치 0건
-        raw_audits = mgr2.collect_raw_audit_events(h2)
-        corr = correlate_observation_with_audit_events([pw_bundle], raw_audits)
-        s = corr["summary"]
-        assert s["business_non_auth_checked_count"] > 0
-        assert s["business_non_auth_actor_mismatch_count"] == 0
-        assert s["total_actor_mismatch_count"] == 0
-        assert s["unknown_actor_business_events_count"] == 0
-        assert s["actor_accuracy_passed"] is True
-    finally:
-        mgr2.stop(h2)
-
-    # 2) 사용자 전환이 없는 단일 사용자 정상 업무 (도메인 1: syn_alice)
+    # 1) 사용자 전환이 없는 단일 사용자 정상 업무 (도메인 1: syn_alice)
     bp_ops = build_default_stack_a_blueprint()
     mgr1 = StackALifecycleManager(purpose="dev")
     h1 = mgr1.boot(bp_ops, stack_a, seed=4321)
@@ -97,7 +47,7 @@ def test_p0_1_observed_actor_with_user_switching_single_user_and_unknown_fallbac
     finally:
         mgr1.stop(h1)
 
-    # 3) 사용자 식별 불가 시 UNKNOWN 명시 및 감사 정확성 실패 처리
+    # 2) 사용자 식별 불가 시 UNKNOWN 명시 및 감사 정확성 실패 처리
     req_a, next_a = _resolve_request_and_next_actor(
         canonical_path="/api/auth/login",
         status_code=200,
@@ -127,15 +77,15 @@ def test_p0_1_observed_actor_with_user_switching_single_user_and_unknown_fallbac
                 request=NormalizedHttpRequest(
                     request_id="rid-unk-1",
                     method="GET",
-                    raw_url="http://127.0.0.1/api/rooms",
-                    canonical_path="/api/rooms",
+                    raw_url="http://127.0.0.1/api/work-items",
+                    canonical_path="/api/work-items",
                     actor_role_id="UNKNOWN",
                     assigned_actor_role_id="syn_alice",
                 ),
                 response=NormalizedHttpResponse(
                     first_status_code=200,
                     final_status_code=200,
-                    final_url="http://127.0.0.1/api/rooms",
+                    final_url="http://127.0.0.1/api/work-items",
                     response_request_id="rid-unk-1",
                 ),
             ),
@@ -143,7 +93,7 @@ def test_p0_1_observed_actor_with_user_switching_single_user_and_unknown_fallbac
     )
     unk_corr = correlate_observation_with_audit_events(
         [unk_bundle],
-        [{"request_id": "rid-unk-1", "actor_role_id": "syn_carol", "method": "GET", "path": "/api/rooms", "status_code": 200, "policy_version": "v1"}],
+        [{"request_id": "rid-unk-1", "actor_role_id": "syn_carol", "method": "GET", "path": "/api/work-items", "status_code": 200, "policy_version": "v1"}],
     )
     assert unk_corr["summary"]["unknown_actor_business_events_count"] == 1
     assert unk_corr["summary"]["business_non_auth_actor_mismatch_count"] == 1
@@ -173,14 +123,10 @@ def _make_clean_domain_summary() -> dict:
             "playwright_missing_keys": [],
             "playwright_all_passed": True,
             "playwright_status_trace": {
-                "after_create_ui": "pending",
-                "after_create_sqlite": "pending",
-                "unchanged_reload_ui": "pending",
-                "after_approve_ui": "approved",
-                "after_approve_sqlite": "approved",
-                "after_relogin_ui": "approved",
-                "after_cancel_ui": "cancelled",
-                "after_cancel_sqlite": "cancelled",
+                "after_create_ui": "open",
+                "after_create_sqlite": "open",
+                "after_update_ui": "in_progress",
+                "after_update_reload_sqlite": "in_progress",
             },
         },
         "data_contract": {
@@ -227,7 +173,7 @@ def test_p0_2_overall_verdict_gate_rejects_every_failure_condition_and_accepts_c
     assert res_clean["overall_passed"] is True
     assert res_clean["failed_gates"] == []
 
-    # 1) 독립 검증 재현 사례 A: 도메인 2 요청 ID 일치 0/89
+    # 1) 독립 검증 재현 사례 A: 요청 ID 일치 0/89
     c_unmatched = copy.deepcopy(clean)
     c_unmatched["data_contract"]["audit_correlation_summary"]["matched_business_request_ids_count"] = 0
     c_unmatched["data_contract"]["audit_correlation_summary"]["unmatched_business_request_ids_count"] = 89
@@ -294,51 +240,3 @@ def test_p0_2_overall_verdict_gate_rejects_every_failure_condition_and_accepts_c
     c_zero_obs = copy.deepcopy(clean)
     c_zero_obs["data_contract"]["audit_correlation_summary"]["business_api_observed_events_count"] = 0
     assert evaluate_domain_verification_gate(c_zero_obs)["overall_passed"] is False
-
-
-# ---------------------------------------------------------------------------
-# [Stack B] Vue 3 + TS + FastAPI + SQLite 회의실 예약·승인 및 Stack A vs B 비교 검증
-# ---------------------------------------------------------------------------
-
-
-def test_v43_stack_b_vue_meeting_rooms_lifecycle_isolation_and_a_vs_b_pilot(tmp_path: Path) -> None:
-    """Stack B(Vue) 기동·HTML 서빙·초기화 계보·Stack D 차단 및 Stack A vs B 동일 업무 비교를 검증한다."""
-    bp = build_meeting_room_booking_blueprint()
-    stack_b = next(s for s in DEFAULT_V43_STACK_CATALOG if s.stack_id == "stack_b_vue_fastapi_sqlite")
-    stack_d = next(s for s in DEFAULT_V43_STACK_CATALOG if s.stack_id == "stack_d_vue_express_sqlite_eval_only")
-    mgr = StackBMeetingRoomsLifecycleManager(purpose="dev")
-
-    # Stack D는 Stack B 관리자에서도 개발 목적 실행 차단
-    with pytest.raises(PermissionError):
-        mgr.boot(bp, stack_d, seed=4401)
-
-    handle = mgr.boot(bp, stack_b, seed=4401)
-    try:
-        with httpx.Client(base_url=handle.backend_base_url, timeout=3.0) as c:
-            h = c.get("/api/health").json()
-            assert h["stack_id"] == "stack_b_vue_fastapi_sqlite"
-            assert h["frontend_bundle_ready"] is True
-            spa = c.get("/rooms")
-            assert spa.status_code == 200
-            assert "VSAI Stack B (Vue)" in spa.text
-
-        sha_4401 = mgr.get_current_db_state_sha256(handle)
-        h_4402 = mgr.reset_state(handle, seed=4402)
-        assert mgr.get_current_db_state_sha256(h_4402) != sha_4401
-        assert h_4402.active_seed == 4402
-        assert h_4402.policy_version == f"{bp.version}-seed4402"
-    finally:
-        mgr.stop(handle)
-    assert not Path(handle.sqlite_db_path).exists()
-
-    # Stack A vs Stack B 비교 파일럿 E2E + 덮어쓰기 차단
-    out = run_stack_a_vs_b_meeting_rooms_pilot(run_id="stack_a_vs_b_pytest_smoke_01", runs_root=tmp_path)
-    res = out["result"]
-    assert res["overall_passed"] is True
-    assert res["stack_a"]["overall_passed"] is True
-    assert res["stack_b"]["overall_passed"] is True
-    assert res["logical_equivalence"]["logical_business_outcome_equivalent"] is True
-    assert res["stack_a"]["data_contract"]["audit_correlation_summary"]["total_actor_mismatch_count"] == 0
-    assert res["stack_b"]["data_contract"]["audit_correlation_summary"]["total_actor_mismatch_count"] == 0
-    with pytest.raises(FileExistsError):
-        run_stack_a_vs_b_meeting_rooms_pilot(run_id="stack_a_vs_b_pytest_smoke_01", runs_root=tmp_path)

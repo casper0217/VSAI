@@ -80,18 +80,17 @@
 ### 4.1 v3.19 인수 결함 보완 (v4.1 — ✅ 완료)
 독립 검증에서 확인된 11개 결함과 v4.1 조건부 인수 추가 보완(감사 실패 시 Bandit 훈련 원천 차단, 빈 행동/예산 0/evidence_kind 불일치/중복 ID 검사, `insufficient_evidence` 원본 우회 차단 및 봉인 불변식, 실제 spec+표현 조건 반사실 검증, Shrinking 포함 검수 `59 vs 70`회 분리, `8/8` 중복 회귀 분류)을 완료했다 (`arena_v41_reliability_pilot_20261216T022029Z_10d075`, `13/13 PASS`).
 
-### 4.2 다중 기술 스택 합성 웹 환경 & 브라우저 비종속 관측 모델 (v4.3 — ✅ Stack A·B·C 3중 스택 구현·비교 실측 완료)
+### 4.2 합성 웹 환경과 브라우저 비종속 관측 모델 (v4.3 실험 기록)
 - **강화된 계약 인터페이스 및 실구현 수집기:**
   - 브라우저 비종속 정규화 관측 모델 ([`vsai/web/observation_model.py`](./vsai/web/observation_model.py)): 전 필드 합성 PII/비밀 자동 마스킹, 직렬화 감사, **양방향(`observed_only` + `sqlite_only`) 요청 ID 완전성**·양측 중복·사용자 정확성 대조(`correlate_observation_with_audit_events`), 필수 HTTP/SPA 키 및 최종 논리 DB 동일성 종합 판정 게이트(`evaluate_domain_verification_gate`, `evaluate_stacks_logical_equivalence`).
   - 브라우저 비종속 수집 어댑터 ([`vsai/web/collectors.py`](./vsai/web/collectors.py)): 실제 인증 응답 기반 관측 주체 추적(`UNKNOWN` 명시, 최초 배정 주체와 분리)으로 `HttpxObservationCollector`·`PlaywrightObservationCollector` 실구현 완료(`HAR` 어댑터는 후속 대상).
   - 다중 스택 합성 웹 환경 계약 ([`vsai/arena/environments/stack_contracts.py`](./vsai/arena/environments/stack_contracts.py)): 직접 생성 시 `stack_id`↔기술 조합 일치 검증 + Stack D는 오직 `final_generalization_eval`만 허용(미정의 목적 `ValueError`).
 - **Stack A / B / C 3중 스택 정상 업무 실측 (`stack_abc_v43_pilot_20261216T075853Z_09ac8f`):**
-  - 동일 회의실 예약·승인 도메인(`bp-v43-meeting-room-booking-v1`, `seed=4401`/`alt=4402`)에서 Stack A(React+FastAPI), Stack B(Vue+FastAPI), Stack C(React+Express + `node:sqlite`, Stack A 프론트엔드 100% 재사용) 3스택 모두 HTTP 필수 `26/26`, SPA 필수 `12/12`, 양방향 요청 ID `89/89`(`0/0`), 사용자 불일치 `0/0`, 초기 논리 DB SHA-256(`c826cf57b0f4c125...`) 및 최종 논리 DB SHA-256(`a96cc253d241db6b...`) 100% 일치 검증 완료.
+  - 동일한 업무를 세 환경에서 실행했다. Stack A(React+FastAPI), Stack B(Vue+FastAPI), Stack C(React+Express + `node:sqlite`, Stack A 프론트엔드 100% 재사용) 3스택 모두 HTTP 필수 `26/26`, SPA 필수 `12/12`, 양방향 요청 ID `89/89`(`0/0`), 사용자 불일치 `0/0`, 초기 논리 DB SHA-256(`c826cf57b0f4c125...`) 및 최종 논리 DB SHA-256(`a96cc253d241db6b...`) 100% 일치 검증 완료.
   - *(정상 업무 및 프론트엔드/백엔드 이식성 검증 범위 한정; AI 판단 능력·제품 종합 효과·일반화 효과 입증 아님.)*
-- **초기 기술 스택 확장 순서 및 일반화 평가:**
-  - `A`: **React + TypeScript + FastAPI + SQLite** (**2개 정상 업무 도메인 구현·검증 완료**)
-  - `B`: **Vue + TypeScript + FastAPI + SQLite** (**회의실 예약·승인 도메인 구현·검증 완료**)
-  - `C`: **React + TypeScript + Express + SQLite** (**회의실 예약·승인 도메인 구현·3중 비교 검증 완료**)
+- **현재 저장소에 남아 있는 구성**
+  - `A` React + TypeScript + FastAPI + SQLite 팀 업무 포털과 공통 런타임
+  - `B`와 `C`는 스택 정의와 과거 비교 결과만 유지한다. 비교용 앱과 실행기는 제거했다.
   - `D`: **Vue + Express + SQLite** (**미사용 기술 조합 일반화 평가 전용** — `final_generalization_eval` 외 목적 영구 차단, 미구현·미실행)
   - 이후 Spring Boot, Laravel, Next.js 등으로 확장.
   - **2축 일반화 측정:** ① 동일 업무의 기술 스택 변경 일반화, ② 새로운 업무 도메인 일반화.
@@ -150,6 +149,6 @@
 
 1. **[완료] v4.1:** v3.19 인수 결함 11건 및 잔여 보완(반사실 선언 외 추가 변경 차단, 정답 `None`/토큰·분할 불일치 차단) 종결.
 2. **[완료] v4.2:** Security Knowledge Base(`2,883`건) provenance·`source_record_sha256`·4시점 분리 + 교체 가능 A~F 정량 실측 + 실행 코드 해시·설정 일치 검증 + `SkillRouter` `175/175` 전달 정합성 확보.
-3. **[1차 완료 / 후속 진행] v4.3 — 브라우저 비종속 관측 모델 + 다중 스택 합성 웹 환경:** 계약 강화·`httpx`/`Playwright` 수집기·Stack A 정상 업무 앱 실측 완료 → 다음으로 Stack A 선언형 취약점/방어 변형 결합 및 Stack B/C/D(평가 전용) 확장.
+3. **v4.3 관측 모델** — 공통 계약, HTTP 및 브라우저 수집기, Stack A 팀 업무 포털을 유지한다.
 4. **v4.4 — Track A 관측 조건부 정책 학습 & 비교군 A~F 평가:** 검증된 경험 메모리 + 관측 조건부 상태 공간 확장 후 최강 공정 고정 규칙 대비 순우위 검증.
 5. **v4.5 — 최종 제품 통합 및 미사용 승인 웹 앱 검증:** 동결된 정책·Hybrid RAG를 `vsai/main.py`와 `vsai/dashboard`에 연결해 전이 효과 및 동일 Finding ID 재검증 입증.

@@ -18,7 +18,7 @@
   <div class="wrap bar">
     <a class="brand" href="#top"><img src="mark.svg" width="34" height="31" alt="">VSAI</a>
     <nav id="nav" aria-label="주요 메뉴"><a href="#process">검증 과정</a><a href="#results">실험 결과</a><a href="#research">연구 문서</a></nav>
-    <a class="repo" href="https://github.com/casper0217/VSAI" aria-label="GitHub 비공개 저장소">
+    <a class="repo" href="https://github.com/casper0217/VSAI" aria-label="GitHub 저장소">
       <svg viewBox="0 0 24 24" width="20" height="20" fill="currentColor" aria-hidden="true"><path d="M12 .7a11.6 11.6 0 0 0-3.67 22.6c.58.1.79-.25.79-.56v-2.16c-3.23.7-3.91-1.37-3.91-1.37-.52-1.34-1.29-1.7-1.29-1.7-1.06-.72.08-.71.08-.71 1.17.08 1.78 1.2 1.78 1.2 1.04 1.76 2.72 1.25 3.38.96.1-.75.4-1.26.74-1.55-2.58-.29-5.29-1.29-5.29-5.74 0-1.27.45-2.3 1.2-3.11-.12-.29-.52-1.47.11-3.07 0 0 .98-.31 3.2 1.19a11 11 0 0 1 5.82 0c2.21-1.5 3.19-1.19 3.19-1.19.63 1.6.24 2.78.12 3.07.74.81 1.19 1.84 1.19 3.11 0 4.46-2.72 5.44-5.3 5.73.42.36.79 1.07.79 2.16v3.18c0 .31.2.67.8.56A11.6 11.6 0 0 0 12 .7Z"/></svg>GitHub
     </a>
     <button class="menu" aria-controls="nav" aria-expanded="false" aria-label="메뉴"><span></span><span></span></button>
@@ -38,31 +38,18 @@
     <div class="art" aria-hidden="true"><canvas id="terrain"></canvas></div>
   </section>
   <div class="stats wrap">
-    <div class="caption"><span class="mono">STACK A · B · C</span><strong>회의실 예약 실험</strong><small>각 스택의 정상 업무 검증 결과</small></div>
+    <div class="caption"><span class="mono">STACK A · B · C</span><strong>관측 일치도</strong><small>v4.3 · 스택별 측정 결과</small></div>
     <div><strong>26<i>/26</i></strong><span>HTTP 업무 검사</span></div>
     <div><strong>12<i>/12</i></strong><span>브라우저 화면 검사</span></div>
     <div><strong>89<i>/89</i></strong><span>요청 ID 양방향 일치</span></div>
   </div>
   <section id="process" class="wrap block">
     <div class="eyebrow">EVIDENCE TRACE</div>
-    <h2>예약 한 건을 어떻게 검증할까?</h2>
-    <p>회의실 예약의 각 단계에서 화면에 보이는 상태와 서버가 남긴 기록을 비교합니다.</p>
-    <div class="trace">
-      <div role="group" aria-label="예약 단계" class="steps">
-        <button aria-pressed="true" data-step="0">예약 요청<span>Pending</span></button>
-        <button aria-pressed="false" data-step="1">관리자 승인<span>Approved</span></button>
-        <button aria-pressed="false" data-step="2">예약 취소<span>Cancelled</span></button>
-      </div>
-      <div class="record" aria-live="polite">
-        <div class="recordHead"><span class="mono">BOOKING</span> <span>합성 예시</span></div>
-        <h3 id="stepTitle">승인을 기다리는 예약</h3>
-        <dl><div><dt>화면 표시</dt><dd id="screen">승인 대기</dd></div><div><dt>SQLite 상태</dt><dd><code id="state">pending</code></dd></div><div><dt>기록된 주체</dt><dd id="actor">예약자</dd></div></dl>
-        <p id="stepNote">예약 요청이 저장됐습니다. 승인 여부는 다음 기록에서 확인합니다.</p>
-      </div>
-    </div>
+    <h2>세 환경의 실행 기록은 일치했을까?</h2>
+    <p>v4.3에서 같은 작업을 서로 다른 기술 조합으로 실행했습니다. 세 환경 모두 요청 89건이 서버 기록과 일치했고 최종 데이터도 같았습니다.</p>
     <details><summary>세 스택의 구현과 비교 방법</summary>
       <div class="stacks"><div><b>Stack A</b>React · FastAPI</div><div><b>Stack B</b>Vue · FastAPI</div><div><b>Stack C</b>React · Express</div></div>
-      <p>세 앱은 모두 SQLite를 사용합니다. 각 앱에서 관측한 요청 ID와 감사 기록을 양방향으로 대조했습니다. 생성 및 수정 시각을 제외하고 비교한 최종 업무 데이터도 세 앱에서 일치했습니다. 이 결과는 예약 업무에 한정됩니다.</p>
+      <p>세 앱은 모두 SQLite를 사용합니다. 각 앱에서 관측한 요청 ID와 감사 기록을 양방향으로 대조했습니다. 생성 및 수정 시각을 제외하고 비교한 최종 업무 데이터도 세 앱에서 일치했습니다. 비교용 앱은 실험 종료 후 삭제했습니다.</p>
       <small>실험 기록 · 09ac8f</small>
     </details>
   </section>
@@ -91,7 +78,7 @@
   <section class="wrap block" id="research">
     <div class="eyebrow">RESEARCH NOTES</div>
     <h2>연구 문서</h2>
-    <p>비공개 GitHub 저장소에 접근할 수 있는 계정으로 열람할 수 있습니다.</p>
+    <p>GitHub에서 기획서와 구현 현황을 확인할 수 있습니다.</p>
     <div class="docs">
       <a href="https://github.com/casper0217/VSAI/blob/main/VSAI_ARCHITECTURE.md">시스템 구조<span>VSAI_ARCHITECTURE.md</span></a>
       <a href="https://github.com/casper0217/VSAI/blob/main/PROJECT_STATUS.md">실험 기록과 한계<span>PROJECT_STATUS.md</span></a>

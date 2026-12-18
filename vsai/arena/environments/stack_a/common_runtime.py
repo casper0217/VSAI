@@ -1,7 +1,6 @@
 """VSAI v4.3 Stack A 공통 런타임 계층 (도메인 독립 수명주기·인증·감사·SPA 서빙·초기화 계보).
 
-Stack A 기술 조합(React + TypeScript + FastAPI + SQLite) 위에서 서로 다른 정상 업무 도메인
-(도메인 1: 팀 업무 요청·공지 포털 / 도메인 2: 회의실 예약 및 승인 시스템)이 공통 재사용하는
+Stack A(React + TypeScript + FastAPI + SQLite)의 공통 기능으로
 수명주기 관리, 결정론적 SQLite 스냅샷 해시, HttpOnly 세션 인증, X-Request-Id 감사 미들웨어,
 보안 헤더, React SPA 정적 번들 서빙, 초기화 실패 시 임시 자원 정리를 제공한다.
 """
@@ -134,8 +133,6 @@ ALLOWED_STATE_HASH_QUERIES: dict[tuple[str, str], str] = {
     ("users", "role_id"): "SELECT * FROM users ORDER BY role_id ASC",
     ("work_items", "item_id"): "SELECT * FROM work_items ORDER BY item_id ASC",
     ("team_notices", "notice_id"): "SELECT * FROM team_notices ORDER BY notice_id ASC",
-    ("meeting_rooms", "room_id"): "SELECT * FROM meeting_rooms ORDER BY room_id ASC",
-    ("room_bookings", "booking_id"): "SELECT * FROM room_bookings ORDER BY booking_id ASC",
 }
 
 
@@ -939,5 +936,5 @@ class SharedStackALifecycleManager(EnvironmentLifecycleManager):
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
-# Stack A(React+TS+FastAPI+SQLite)와 Stack B(Vue+FastAPI+SQLite) 모두 스택 분기 없이 공유하는 별칭
+# FastAPI + SQLite 공통 수명주기 관리자 별칭
 SharedFastApiSqliteLifecycleManager = SharedStackALifecycleManager

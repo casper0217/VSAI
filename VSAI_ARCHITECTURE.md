@@ -178,10 +178,8 @@ vsai/
     turn_chain_evaluator.py    #   라이브/오프라인 단일 턴 사슬·구조화 정책 평가기
     arena_auditors.py          #   선언형 입력 감사 · 표면 편향 감사 · 분할 독립성 · fail-closed 게이트
     defense_evaluator.py       #   IndependentDefenseOracle · 5계층 방어 무결성 · 결함 주입
-    environments/              #   [Facade + v4.3 실구현] IsolatedWorkspaceApp + stack_contracts.py(Stack D 엄격 화이트리스트) + stack_{a,b,c}/
-      stack_a/                 #     [v4.3 Stack A + 공통 FastAPI/SQLite 런타임] common_runtime(양방향/필수키/논리DB 게이트), 도메인 1·2
-      stack_b/                 #     [v4.3 Stack B Vue 3 + TS] meeting_rooms/(Vue SFC 5종 + 공통 백엔드/DB 재사용), v43_stack_a_vs_b_pilot
-      stack_c/                 #     [v4.3 Stack C React+TS + Express + node:sqlite] meeting_rooms/(Express 백엔드 + Stack A React 재사용), v43_stack_abc_comparison_pilot
+    environments/              #   [Facade + v4.3 실구현] IsolatedWorkspaceApp + stack_contracts.py(Stack D 엄격 화이트리스트) + stack_a/
+      stack_a/                 #     [v4.3 Stack A + 공통 FastAPI/SQLite 런타임] common_runtime(양방향/필수키/논리DB 게이트), 팀 업무 포털
     generators/                #   [Facade] Combinatorial/Seeded 생성기 · Shrinking
     setters/                   #   [Facade] AbstractDynamicPolicySetter · LLM/Mock/Combinatorial Setter
     validators/                #   [Facade] IndependentProblemValidator · Auditors
@@ -221,6 +219,5 @@ vsai/
 | `python -m vsai.acip.sast_cli --target vsai --fail-on-high` | 오프라인 AST 분석 | ✅ `CONFIRMED 이슈=0건` 통과 |
 | `python -m vsai.arena.experiments.v41_reliability_pilot` (또는 구 경로 `vsai.arena.v41_reliability_pilot`) | 검수·녹화·방어 `127.0.0.1` / `SIMULATION` HTTP `0회` | ✅ `arena_v41_reliability_pilot_20261216T033142Z_678a3a` (`13/13 PASS`, 2단계 데이터집합+사례 게이트, 실제 규칙 반사실 검증, `v3.18`·`v3.19` SHA-256 무수정) |
 | `python -m vsai.knowledge.benchmark_runner` (`vsai/knowledge`) | 오프라인 CPU 로컬 전용 (유료 API `0회`, 네트워크 `0회`) | ✅ `rag_v42_benchmark_20261216T033153Z_9f6e2f` (동일/합집합/확장 3종 정답 + `SkillRouter` `175/175` 전달 감사 + `source_record_sha256`·4시점 분리 + 실행 코드 해시·`get_runtime_config()` 검증) |
-| `python -m vsai.arena.environments.stack_c.v43_stack_abc_comparison_pilot` (`vsai/arena/environments/stack_c`) | 로컬 격리 `127.0.0.1` Stack A·B·C 3중 비교 (유료 API `0회`) | ✅ `stack_abc_v43_pilot_20261216T075853Z_09ac8f` (Stack A React+FastAPI / B Vue+FastAPI / C React+Express 전원 HTTP `26/26`·SPA `12/12`·양방향 요청 ID `89/89`·초기/최종 논리 DB SHA-256 100% 일치) |
 | `python -m vsai.learning.policy_vs_experience_pilot` (`vsai/learning`) | 소유자 승인 유료 OpenAI API (`max_retries=0`, 와이어 HTTP 상한 강제) / 오프라인 재채점(`0회`) | ✅ `1b9bec`(`da083d` 56건 오프라인 재채점) + `ba9551`(`gpt-6-luna`, 와이어 HTTP `41`회/SDK 재시도 `0`, 입력 `63,348`/출력 `13,877`, 비용 `UNKNOWN`, `A 4/10 · B 8/10 · C 7/10 · D 6/10`[감사보정 `8/10`], 개선 `0건` — 공식 규칙 대비 경험 순효용 미입증) |
 | 전체 회귀 테스트 `.venv/bin/pytest -q` | 로컬 `127.0.0.1` 합성 + 소켓 차단 `SIMULATION` + 오프라인 CPU RAG + Playwright Chromium (유료 API `0회`) | ✅ 최종 코드 변경 후 단일 전체 실행 **`194 passed in 673.22s (0:11:13), 0 warnings`** ([PROJECT_STATUS.md §6](./PROJECT_STATUS.md)) |
