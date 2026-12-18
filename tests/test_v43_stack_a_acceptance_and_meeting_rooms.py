@@ -91,6 +91,7 @@ def test_p0_1_spa_dedicated_status_negative_control_sqlite_match_and_missing_key
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.fast
 def test_p0_2_observation_privacy_all_application_state_and_http_fields_positive_and_negative() -> None:
     """모든 관측 필드의 합성 PII 자동 비식별화(긍정)와 비식별화 누락 검출(부정)을 검증한다."""
     syn_email = "syn.person@example.test"
@@ -251,6 +252,7 @@ def test_p1_1_reset_lineage_same_and_cross_seed_and_init_failure_cleanup(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.fast
 def test_p1_2_stack_d_strict_allowlist_and_request_id_audit_breakdown() -> None:
     """Stack D는 오직 final_generalization_eval만 허용하고 미정의 목적을 거부하며, 감사 대조 지표를 분리 집계한다."""
     stack_a = next(s for s in DEFAULT_V43_STACK_CATALOG if s.stack_id == "stack_a_react_ts_fastapi_sqlite")

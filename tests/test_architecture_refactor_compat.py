@@ -3,6 +3,10 @@ from __future__ import annotations
 import importlib
 from pathlib import Path
 
+import pytest
+
+pytestmark = pytest.mark.fast
+
 FACADE_PACKAGES: tuple[str, ...] = (
     "vsai.web",
     "vsai.knowledge",

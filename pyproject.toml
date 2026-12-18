@@ -27,3 +27,7 @@ dev = [
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+markers = [
+    "fast: offline checks without model downloads, browsers or private run artifacts",
+    "run_archive: needs locally retained historical experiment files",
+]

@@ -38,6 +38,7 @@ from vsai.learning.real_experience_eval_v2 import (
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.fast
 def test_p0_1_task_answerability_audit_and_condition_consistent_expectations() -> None:
     """10개 평가 과제의 답변 가능성 분류(관측단독 2 · 공식규칙필요 6 · 필수보류 2)와 부정 대조군 차단을 검증한다."""
     tasks = build_leakfree_v2_tasks()
@@ -79,6 +80,7 @@ def test_p0_1_task_answerability_audit_and_condition_consistent_expectations() -
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.run_archive
 def test_p0_2_experience_extractor_blocks_missing_single_400_observation_and_mismatch(tmp_path: Path) -> None:
     """Stack C 복사본에서 정원 초과 400 관측 1건만 제거하면 해당 경험 등록이 즉시 차단되어야 한다."""
     # 1) 정상 원본(185504 domain_1 + 09ac8f stack_c)은 모든 원자적 사실 통과(차단 0건)
@@ -139,6 +141,7 @@ def test_p0_2_experience_extractor_blocks_missing_single_400_observation_and_mis
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.run_archive
 def test_p0_3_unified_scope_filter_on_episodic_rag_eliminates_cross_scope_leaks(tmp_path: Path) -> None:
     """applicable_scope 필터를 적용한 D(경험 RAG)는 타 범위 누출 0건을 보장한다."""
     store = VerifiedExperienceStore(db_path=tmp_path / "mixed.sqlite3")
@@ -166,6 +169,7 @@ def test_p0_3_unified_scope_filter_on_episodic_rag_eliminates_cross_scope_leaks(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.fast
 def test_p1_1_five_way_outcome_separates_unnecessary_abstention_from_correct_rejection() -> None:
     """확정 가능 과제에서 보류하면 'unnecessary_abstention'으로 분리되며 거부 성공으로 집계되지 않는다."""
     tasks = build_leakfree_v2_tasks()
@@ -211,6 +215,7 @@ def test_p1_1_five_way_outcome_separates_unnecessary_abstention_from_correct_rej
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.fast
 def test_p1_2_korean_report_hallucination_screen_catches_500_customers_and_fake_entities() -> None:
     """기존 정답 보고서에 '추가로 고객 500명에게 회의실 예약 알림이 전송됐다'를 추가하면 반드시 FAIL이어야 한다."""
     tasks = build_leakfree_v2_tasks()
@@ -258,6 +263,7 @@ def test_p1_2_korean_report_hallucination_screen_catches_500_customers_and_fake_
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.fast
 def test_p1_3_transport_counting_httpx_reproduces_sdk_retries_and_enforces_hard_wire_cap() -> None:
     """외부 호출 없는 MockTransport로 SDK 기본 재시도(1회->3회)를 계측하고, 전송 상한(1회) 물리 차단을 검증한다."""
     always_500 = httpx.MockTransport(lambda req: httpx.Response(500, json={"error": {"message": "server error"}}))
@@ -307,6 +313,7 @@ def test_p1_3_transport_counting_httpx_reproduces_sdk_retries_and_enforces_hard_
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.run_archive
 def test_section8_abcd_offline_pilot_and_da083d_56_rescore(tmp_path: Path) -> None:
     """오프라인 A/B/C/D 4조건 파일럿과 기존 da083d 56건 일관 재채점의 정확성을 검증한다."""
     rescore_out = rescore_da083d_all_56_responses(runs_root=tmp_path / "rescore")

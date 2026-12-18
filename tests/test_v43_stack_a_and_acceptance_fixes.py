@@ -275,6 +275,7 @@ def test_p1_2_reproducibility_code_hashes_and_retriever_runtime_config() -> None
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.fast
 def test_v43_observation_model_deep_immutability_and_direct_construction_redaction() -> None:
     """직접 생성 시에도 민감 헤더/URL/Bearer/JWT/이메일/전화번호를 자동 마스킹하고 중첩 가변 객체를 차단한다."""
     raw_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJzeW5fYWxpY2UifQ.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c"
@@ -344,6 +345,7 @@ def test_v43_observation_model_deep_immutability_and_direct_construction_redacti
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.fast
 def test_v43_stack_d_isolation_enforced_at_construction_and_execution() -> None:
     """Stack D 및 (vue, express, sqlite) 조합의 dev/train/curriculum/memory 투입을 생성·실행 단계 모두에서 차단한다."""
     # 1) Stack D를 dev_and_train으로 직접 생성 시 즉시 실패

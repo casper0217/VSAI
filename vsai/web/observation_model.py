@@ -54,6 +54,7 @@ SENSITIVE_PARAM_SUBSTRINGS: tuple[str, ...] = (
     "passwd",
     "pwd",
     "api_key",
+    "api-key",
     "apikey",
     "auth",
     "session",
@@ -143,6 +144,14 @@ def redact_sensitive_headers(headers: dict[str, str] | tuple[tuple[str, str], ..
         lk = str(k).strip().lower()
         if lk in SENSITIVE_HEADER_KEYS or any(sub in lk for sub in ("token", "secret", "password", "cookie", "auth")):
             out[lk] = "[REDACTED]"
+        elif lk in {"referer", "location", "content-location"}:
+            # Sanitize the entire URL before limiting its stored length.
+            # An invalid URL must never fall back to the original header.
+            try:
+                cleaned = redact_url_secrets(str(v))
+                out[lk] = redact_inline_secrets_and_pii(cleaned) if len(cleaned) <= 300 else "[REDACTED]"
+            except ValueError:
+                out[lk] = "[REDACTED]"
         else:
             out[lk] = redact_inline_secrets_and_pii(str(v)[:300])
     return out
@@ -170,23 +179,6 @@ def _freeze_redacted_header_pairs(v: Any) -> tuple[tuple[str, str], ...]:
         cleaned = redact_sensitive_headers(tuple(pairs))
         return tuple(sorted(cleaned.items()))
     raise TypeError(f"Expected dict or sequence of (k, v) pairs for headers, got {type(v).__name__}")
-
-
-def _freeze_security_header_pairs(v: Any) -> tuple[tuple[str, str], ...]:
-    if isinstance(v, dict):
-        items = list(v.items())
-    elif isinstance(v, (list, tuple)):
-        items = list(v)
-    else:
-        raise TypeError(f"Expected dict or sequence of (k, v) pairs for security_headers, got {type(v).__name__}")
-    out: dict[str, str] = {}
-    for k, val in items:
-        lk = str(k).strip().lower()
-        if lk in SENSITIVE_HEADER_KEYS or any(sub in lk for sub in ("token", "secret", "password", "cookie", "auth")):
-            out[lk] = "[REDACTED]"
-        else:
-            out[lk] = redact_inline_secrets_and_pii(str(val)[:300])
-    return tuple(sorted(out.items()))
 
 
 class CookieSecurityFlags(BaseModel):
@@ -303,7 +295,7 @@ class NormalizedHttpResponse(BaseModel):
     @field_validator("security_headers", mode="before")
     @classmethod
     def _freeze_sec_headers(cls, v: Any) -> tuple[tuple[str, str], ...]:
-        return _freeze_security_header_pairs(v)
+        return _freeze_redacted_header_pairs(v)
 
 
 class NormalizedNetworkEvent(BaseModel):
