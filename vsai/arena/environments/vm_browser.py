@@ -78,14 +78,18 @@ def stage(tree: Path) -> None:
     (tree / "tmp").chmod(0o1777)
 
 
+class DisplayMismatch(ValueError):
+    """Visible state, DOM state or browser metadata is inconsistent."""
+
+
 def validate(record: dict, phase: str) -> None:
     """Require login, an unchanged reload, one edit, and a second reload for the same item."""
     if (set(record) != {"item", "responses", "sha256", "ui", "version"}
             or not isinstance(record["version"], str) or not re.fullmatch(r"\d+(?:\.\d+){3}", record["version"])):
-        raise ValueError("Missing or malformed browser evidence")
+        raise DisplayMismatch("Missing or malformed browser evidence")
     expected = [["open", "open"]] * 2 + [["in_progress", "in_progress"]] * 2
     if record["ui"] != expected:
-        raise ValueError("Missing or inconsistent visible and recorded statuses")
+        raise DisplayMismatch("Missing or inconsistent visible and recorded statuses")
     rows = record["responses"]
     if not isinstance(rows, list) or len(rows) != 13:
         raise ValueError("Incomplete browser API observations")

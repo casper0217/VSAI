@@ -15,7 +15,7 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from vsai.web.observation_model import BrowserApiCounts
 from vsai.web.report_evidence import ReportEvidenceError
-from vsai.web.report_run import HAR_REPORT, LOCAL_REPORT, ReportFormat, load_report_with_digest
+from vsai.web.report_run import HAR_REPORT, LOCAL_REPORT, VM_REPORT, ReportFormat, load_report_with_digest
 from vsai.web.summary_usage import OUTPUT_LIMIT, SummaryBudget, UsageTotals, reserve, settle
 
 
@@ -28,6 +28,10 @@ SYSTEM_PROMPT = (
 
 class SummarySettingsError(ValueError):
     """The request does not match the pre-registered summary settings."""
+
+
+class OfflineOnlyError(SummarySettingsError):
+    """The report may only be reviewed without a model."""
 
 
 class SummaryConfig(BaseModel):
@@ -91,10 +95,10 @@ class RunSummary(BaseModel):
     facts: str
     case_sha256: str | None = None
     settings_sha256: str | None = None
-    evidence_check: Literal["saved_observations_consistent"] | None = None
+    evidence_check: Literal["saved_observations_consistent", "saved_vm_record_consistent", "vm_review_held"] | None = None
     commentary: str | None = None
     status: Literal["ok", "no_data", "refused", "invalid_response", "timeout", "request_failed",
-                    "budget_blocked"] = "ok"
+                    "budget_blocked", "held"] = "ok"
     blocked_by: str | None = None
     cumulative: UsageTotals | None = None
     request_limit: int = 0
@@ -207,6 +211,14 @@ def summarize_run(directory: str | Path, config: SummaryConfig | None = None,
     """Post-process one completed report. Never retry or switch providers on errors."""
     config = config or SummaryConfig.from_env()
     layout, result, digest = load_report_with_digest(directory)
+    if layout == VM_REPORT:
+        if config.provider != "offline" or expected_settings_sha256 is not None:
+            raise OfflineOnlyError("VM reviews are offline only")
+        from vsai.web.vm_report import SCOPE_LIMIT
+        ok = result["state"] == "consistent"
+        return RunSummary(provider="offline", model=None, facts=result["facts"] + " " + SCOPE_LIMIT,
+                          case_sha256=digest, status="ok" if ok else "held", blocked_by=result["reason"],
+                          evidence_check="saved_vm_record_consistent" if ok else "vm_review_held")
     if layout == LOCAL_REPORT and config.provider == "openai":
         raise ValueError("Local lab reports cannot use external providers")
     facts, observed = _facts(layout, result)
@@ -282,6 +294,8 @@ def main() -> int:
             print(digest)
             return 0
         summary = summarize_run(args.directory, config, expected_settings_sha256=args.expect_settings_sha256)
+    except OfflineOnlyError:
+        parser.error("VM 검산은 오프라인에서만 가능합니다. VSAI_SUMMARY_PROVIDER=offline으로 설정하세요.")
     except SummarySettingsError:
         parser.error("요약 설정 해시가 일치하지 않아 예산 예약과 모델 요청 전에 중단했습니다.")
     except ReportEvidenceError:

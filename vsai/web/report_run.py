@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import uuid
@@ -37,6 +38,9 @@ HAR_REPORT = ReportFormat(
 LOCAL_REPORT = ReportFormat(
     "v43_stack_a_normal_business_pilot", "stack_a_v43_normal_pilot",
     "result.json", "report.md", ("sanitized_observation_bundles.json", "sanitized_audit_correlation.json"),
+)
+VM_REPORT = ReportFormat(
+    "stack_a_vm_record_review", "vm_review", "result.json", "report.md", ("vm_evidence.json",),
 )
 
 
@@ -100,9 +104,17 @@ def _reject_constant(_: str) -> None:
     raise ValueError("Non-finite number")
 
 
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError("Non-finite number")
+    return value
+
+
 def _parse(data: bytes, *, as_list: bool = False):
     try:
-        value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+        value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object,
+                           parse_constant=_reject_constant, parse_float=_finite_float)
     except (ValueError, RecursionError):
         raise ReportEvidenceError("Invalid report JSON") from None
     if not isinstance(value, list if as_list else dict):
@@ -122,6 +134,8 @@ def _checked_result(directory: Path, layout: ReportFormat, run_id: str) -> tuple
         digests[name] = hashlib.sha256(data).hexdigest()
         if name != layout.markdown:
             documents[name] = _parse(data, as_list=name == "sanitized_observation_bundles.json")
+        elif layout == VM_REPORT:
+            documents[name] = data
     manifest = documents["manifest.json"]
     if (manifest.get("run_id") != run_id or manifest.get("kind") != layout.kind
             or manifest.get("artifacts") != list(layout.artifacts)
@@ -137,6 +151,10 @@ def _checked_result(directory: Path, layout: ReportFormat, run_id: str) -> tuple
         elif layout == LOCAL_REPORT:
             verify_local(result, documents["sanitized_observation_bundles.json"],
                          documents["sanitized_audit_correlation.json"])
+        elif layout == VM_REPORT:
+            from vsai.web.vm_report import verify_saved
+            verify_saved(manifest, result, documents["vm_evidence.json"], digests["vm_evidence.json"],
+                         documents[layout.markdown])
         else:
             raise ValueError("Unknown report format")
     except (KeyError, AttributeError, TypeError, ValueError, RecursionError, OverflowError):
@@ -156,7 +174,7 @@ def load_report_with_digest(directory: str | Path) -> tuple[ReportFormat, dict, 
     status = _parse(path.read_bytes())
     if status.get("status") != "completed":
         raise RuntimeError("Report run is not complete")
-    for layout in (LOCAL_REPORT, HAR_REPORT):
+    for layout in (LOCAL_REPORT, HAR_REPORT, VM_REPORT):
         if status.get("kind") == layout.kind and isinstance(status.get("run_id"), str):
             result, digests = _checked_result(folder, layout, status["run_id"])
             if status.get("artifact_sha256") != digests:
@@ -171,7 +189,7 @@ def load_report(directory: str | Path) -> tuple[ReportFormat, dict]:
 
 
 def load_run_result(directory: str | Path) -> dict:
-    """Read either report layout without trusting paths supplied by the manifest."""
+    """Read a supported report without trusting paths supplied by the manifest."""
     return load_report(directory)[1]
 
 

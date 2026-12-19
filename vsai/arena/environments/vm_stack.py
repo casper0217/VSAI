@@ -49,6 +49,10 @@ def create_disk(root: Path) -> None:
     _run(root, ["qemu-img", "convert", "-f", "raw", "-O", "qcow2", "empty.raw", "state.qcow2"])
 
 
+class WorkflowMismatch(ValueError):
+    """The selected item or database state does not match the workflow."""
+
+
 def check_response(line: bytes, phase: str, previous: list[dict], *, browser: bool = False) -> dict:
     if not line.startswith(b"STACK ") or len(previous) >= len(_PHASES) or phase != _PHASES[len(previous)]:
         raise RuntimeError("Unexpected workflow step")
@@ -58,12 +62,12 @@ def check_response(line: bytes, phase: str, previous: list[dict], *, browser: bo
     item, digest = record.get("item"), record.get("sha256")
     if (type(item) is not int or item <= 0 or not isinstance(digest, str)
             or not re.fullmatch("[a-f0-9]{64}", digest)):
-        raise ValueError("Invalid workflow identifiers")
+        raise WorkflowMismatch("Invalid workflow identifiers")
     changed = phase in ("change", "repeat")
     if previous:
         restored = digest == previous[0]["sha256"]
         if item != previous[0]["item"] or restored == changed:
-            raise ValueError("Unexpected database state or item")
+            raise WorkflowMismatch("Unexpected database state or item")
     expected = []
     if changed:
         expected = [[phase + "-login", 200, None, None], [phase + "-before", 200, item, "open"],
