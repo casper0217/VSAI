@@ -90,7 +90,15 @@ def test_only_status_and_timestamp_may_change(tmp_path):
     empty, baseline = inspect(before, seed(before, False))
     record = seed(changed, True)
     counts, stable = inspect(changed, record)
-    assert empty == dict(status="open", audit_count=0, session_count=0)
+    assert empty == dict(status="open", audit_count=0, session_count=0, audit_events=[])
+    events = counts.pop("audit_events")
+    route = f"/api/work-items/{record['item']}"
+    assert events == [
+        ["change-login", "anonymous", "POST", "/api/auth/login", 200],
+        ["change-before", "owner", "GET", route, 200],
+        ["change-update", "owner", "PATCH", route, 200],
+        ["change-after", "owner", "GET", route, 200],
+    ]
     assert counts == dict(status="in_progress", audit_count=4, session_count=1)
     assert baseline == stable
     with closing(sqlite3.connect(changed)) as db:

@@ -282,8 +282,9 @@ def check_vm(kernel: Path, expected_sha256: str, *, review: bool = False, stack_
                     process.kill()
         # Read the active disk after shutdown, independently of guest RAM and console output.
         if stack_a:
-            from .vm_stack import inspect_disk
+            from .vm_stack import AUDIT_SCHEMA, inspect_disk
             inspect_disk(root, result["workflow"])
+            result["audit_schema"] = AUDIT_SCHEMA
             if browser:
                 from .vm_browser import verify_build
                 result["frontend_sha256"] = verify_build(root / "guest", result["workflow"])
@@ -306,14 +307,32 @@ def main() -> int:
     mode.add_argument("--review", action="store_true", help="Check a synthetic report with the dashboard reader")
     mode.add_argument("--stack-a", action="store_true", help="Run and restore a normal Stack A edit twice")
     mode.add_argument("--browser", action="store_true", help="Run the Stack A edit through React and Chromium inside the VM")
+    parser.add_argument("--report-root", type=Path, help="Save a new offline review of this Stack A run")
     args = parser.parse_args()
+    if args.report_root and not (args.stack_a or args.browser):
+        parser.error("--report-root requires --stack-a or --browser")
     start = time.monotonic()
     try:
         result = check_vm(args.kernel, args.sha256, review=args.review, stack_a=args.stack_a, browser=args.browser)
-        print(json.dumps(result, indent=2, ensure_ascii=False))
+        output = json.dumps(result, indent=2, ensure_ascii=False) + "\n"
+        completed = True
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError, KeyError, ImportError) as exc:
-        print(f"VM check incomplete after {time.monotonic()-start:.2f}s: {exc}", file=sys.stderr)
+        output = f"VM check incomplete after {time.monotonic()-start:.2f}s: {exc}\n"
+        completed = False
+        sys.stderr.write(output)
+    if args.report_root:
+        try:
+            from vsai.web.vm_report import publish_review
+            directory, review = publish_review(output.encode(), browser=args.browser, runs_root=args.report_root)
+        except (ValueError, RuntimeError, OSError, ImportError):
+            print("VM report could not be saved", file=sys.stderr)
+            return 2
+        print(directory / "report.md", file=sys.stderr)
+        if review["state"] != "consistent":
+            return 1
+    if not completed:
         return 1
+    sys.stdout.write(output)
     return 0
 
 

@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 
 from vsai.arena.environments.vm_browser import DisplayMismatch
-from vsai.arena.environments.vm_stack import WorkflowMismatch, check_response
+from vsai.arena.environments.vm_stack import AUDIT_SCHEMA, WorkflowMismatch, check_response, check_saved_audit
 from vsai.web.report_run import (
     DEFAULT_RUNS_ROOT, VM_REPORT, _parse, publish_artifacts, record_run, utc_now,
 )
@@ -18,6 +18,9 @@ _MAX_BYTES = 64 * 1024
 SCOPE_LIMIT = ("SQLite 원본과 개별 감사 행은 저장본에 없어 다시 확인할 수 없습니다. "
                "이 검사는 앱의 보안 수준을 판정하지 않습니다.")
 _REASONS = {
+    "audit_unavailable": ("missing", "저장된 감사 건수는 응답 수와 같지만 개별 감사 기록이 없어 요청별 일치는 미확인입니다."),
+    "audit_missing": ("missing", "요청별 감사 기록이 빠져 있어 응답과 전부 대조할 수 없습니다."),
+    "audit_mismatch": ("mismatch", "감사 기록의 요청 번호, 사용자 구분, 메서드, 경로, 응답 코드 또는 순서가 예상과 다릅니다."),
     "empty": ("missing", "완료 기록이 비어 있습니다."),
     "fields": ("missing", "실행 환경이나 완료 여부를 확인할 필드가 빠졌습니다."),
     "steps": ("missing", "초기 상태, 두 차례 변경과 복원에 필요한 다섯 시점이 모두 남아 있지 않습니다."),
@@ -57,6 +60,11 @@ def _problem(data: dict, browser: bool) -> dict | None:
     if browser and "frontend_sha256" not in data:
         return {"held": "screen"}
     required = _BASE | ({"frontend_sha256"} if browser else set())
+    detailed = "audit_schema" in data
+    if detailed:
+        if data["audit_schema"] != AUDIT_SCHEMA:
+            return {"held": "invalid"}
+        required.add("audit_schema")
     elapsed = data["elapsed_seconds"]
     if (data.keys() != required or type(elapsed) not in (float, int) or not 0 < elapsed < math.inf
             or not isinstance(data["qemu"], str) or not re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]{1,4}){2}", data["qemu"])
@@ -83,7 +91,10 @@ def _problem(data: dict, browser: bool) -> dict | None:
             return {"held": "storage", "step": index}
         if ui and not {"ui", "version"} <= row.keys():
             return {"held": "screen", "step": index}
-        if row.keys() != _STEP | ({"ui", "version"} if ui else set()):
+        if detailed and "audit_events" not in row:
+            return {"held": "audit_missing", "step": index}
+        fields = _STEP | ({"ui", "version"} if ui else set()) | ({"audit_events"} if detailed else set())
+        if row.keys() != fields:
             return {"held": "invalid", "step": index}
         count = (13 if browser else 4) if changed else 0
         if not isinstance(row["responses"], list) or len(row["responses"]) < count:
@@ -108,6 +119,14 @@ def _problem(data: dict, browser: bool) -> dict | None:
             return {"held": "display", "step": index}
         except ValueError:
             return {"held": "http", "step": index}
+        if detailed:
+            events = row["audit_events"]
+            if not isinstance(events, list) or len(events) < count:
+                return {"held": "audit_missing", "step": index}
+            try:
+                check_saved_audit(previous[-1], events)
+            except ValueError:
+                return {"held": "audit_mismatch", "step": index}
     return None
 
 
@@ -122,7 +141,11 @@ def _review(raw: bytes, browser: bool, expected: str | None) -> dict:
         return {"held": "interrupted"}
     try:
         data = _parse(raw)
-        return _problem(data, browser) or data
+        problem = _problem(data, browser)
+        if problem:
+            return problem
+        # New reviews require independent rows, even if every schema marker was removed.
+        return data if "audit_schema" in data else {"held": "audit_unavailable"}
     except (ValueError, TypeError, OverflowError, RecursionError):
         return {"held": "invalid"}
 
@@ -130,12 +153,19 @@ def _review(raw: bytes, browser: bool, expected: str | None) -> dict:
 def _result(manifest: dict, evidence: dict) -> dict:
     browser = manifest["mode"] == "browser"
     result = {key: manifest[key] for key in ("run_id", "mode", "source_sha256", "expected_sha256")}
+    if "audit_schema" in manifest:
+        result["audit_schema"] = manifest["audit_schema"]
     if "held" in evidence:
         problem = evidence["held"]
         state, reason = _REASONS[problem]
         if "step" in evidence:
             reason = f"{_LABELS[evidence['step']]} 단계에서 확인을 멈췄습니다. " + reason
-        return dict(result, state=state, reason=problem, facts=reason, action=_ACTIONS[state])
+        action = _ACTIONS[state]
+        if problem in ("audit_missing", "audit_unavailable"):
+            action = "해당 실행에서 요청별 감사 기록을 저장했는지 확인하세요. 건수만으로는 대조할 수 없습니다."
+        elif problem == "audit_mismatch":
+            action = "해당 단계의 요청 번호별로 응답과 감사 기록을 대조하세요. 총건수가 같아도 일치를 보장하지 않습니다."
+        return dict(result, state=state, reason=problem, facts=reason, action=action)
     steps = evidence["workflow"]
     count = sum(len(row["responses"]) for row in steps)
     screens = sum(len(row.get("ui", [])) for row in steps) if browser else None
@@ -143,10 +173,25 @@ def _result(manifest: dict, evidence: dict) -> dict:
     timeline = [{k: row[k] for k in ("status", "audit_count", "session_count")} for row in steps]
     facts = (f"두 차례에 걸쳐 화면을 {screens}번 확인했습니다. 변경 전후에 새로고침해도 화면과 응답의 업무 상태가 일치했습니다."
              if browser else "서버 전용 기록으로 화면 상태는 확인하지 않았습니다.")
-    facts += (f" 같은 업무의 API 응답 {count}건과 기록된 감사 건수 합계가 같습니다. "
-              "두 번 복원한 뒤 모두 DB 해시가 초기값과 같고 세션과 감사 기록은 0건입니다.")
+    if "audit_schema" in evidence:
+        matched = sum(len(row["audit_events"]) for row in steps)
+        result["audit_matched"] = matched
+        facts += f" API 응답 {count}건을 요청 번호별로 대조해 감사 기록 {matched}건과 일치함을 확인했습니다. "
+    else:
+        # Preserve the exact rendered bytes of reports created before request-level evidence.
+        facts += f" 같은 업무의 API 응답 {count}건과 기록된 감사 건수 합계가 같습니다. "
+    facts += "두 번 복원한 뒤 모두 DB 해시가 초기값과 같고 세션과 감사 기록은 0건입니다."
     return dict(result, state="consistent", reason=None, facts=facts,
                 timeline=timeline, counts=dict(responses=count, screen_checks=screens, restores=restores))
+
+
+def scope_limit(result: dict) -> str:
+    if "audit_schema" not in result:
+        return SCOPE_LIMIT
+    if result["state"] != "consistent":
+        return "요청별 대조를 완료하지 못했습니다. 앱의 보안 수준은 판정하지 않습니다."
+    return ("저장한 감사 항목만 대조했습니다. 폐기된 SQLite 원본은 다시 확인할 수 없습니다. "
+            "이 검사는 앱의 보안 수준을 판정하지 않습니다.")
 
 
 def markdown(result: dict) -> str:
@@ -160,11 +205,18 @@ def markdown(result: dict) -> str:
         for label, step in zip(_LABELS, result["timeline"], strict=True):
             state = "진행 중" if step["status"] == "in_progress" else "열림"
             lines.append(f"| {label} | {state} | {step['audit_count']} | {step['session_count']} |")
+        if "audit_matched" in result:
+            lines += ["", "## 요청별 대조", "",
+                      "서버가 남긴 감사 기록에서 요청 번호, 로그인 전 또는 업무 소유자 구분, HTTP 메서드, 경로, 응답 코드를 확인했습니다."]
+            if result["mode"] == "browser":
+                lines.append("동시에 읽는 업무와 공지 목록은 두 요청의 완료 순서가 바뀌어도 각각의 요청 번호와 내용이 맞아야 합니다.")
+            else:
+                lines.append("서버 전용 응답에는 요청 번호와 응답 코드가 있습니다. 메서드와 경로는 정해진 업무 절차를 기준으로 대조했습니다.")
         lines += ["", "실행 당시 호스트가 종료 후 디스크를 대조했다고 기록돼 있습니다.", ""]
     else:
         lines += ["## 사람이 확인할 사항", "", result["action"], "",
                   "보류된 입력은 복사하지 않고 사유와 파일 해시만 남겼습니다.", ""]
-    lines += ["## 확인 범위의 한계", "", SCOPE_LIMIT, ""]
+    lines += ["## 확인 범위의 한계", "", scope_limit(result), ""]
     if result["expected_sha256"] is None:
         lines.append("별도 기준 해시가 없어 입력 파일의 변경 여부는 확인하지 않았습니다.")
     elif result["reason"] != "digest":
@@ -179,6 +231,8 @@ def verify_saved(manifest: dict, result: dict, evidence: dict, digest: str, docu
     if (manifest["mode"] not in ("browser", "server") or not _digest(source)
             or expected is not None and not _digest(expected)):
         raise ValueError("Invalid VM metadata")
+    if "audit_schema" in manifest and manifest["audit_schema"] != AUDIT_SCHEMA:
+        raise ValueError("Unknown audit schema")
     if "held" in evidence:
         if evidence.keys() - {"held", "step"} or ("step" in evidence and (
                 type(evidence["step"]) is not int or not 0 <= evidence["step"] < len(_LABELS))):
@@ -187,7 +241,8 @@ def verify_saved(manifest: dict, result: dict, evidence: dict, digest: str, docu
         if problem not in _REASONS or (problem == "digest") != (expected is not None and source != expected):
             raise ValueError("Invalid hold")
     else:
-        if (source != digest or expected is not None and source != expected
+        if (manifest.get("audit_schema") != evidence.get("audit_schema")
+                or source != digest or expected is not None and source != expected
                 or _problem(evidence, manifest["mode"] == "browser") is not None):
             raise ValueError("VM record mismatch")
     checked = _result(manifest, evidence)
@@ -198,15 +253,22 @@ def verify_saved(manifest: dict, result: dict, evidence: dict, digest: str, docu
 
 def write_report(path: Path, *, browser: bool = True, expected: str | None = None,
                  runs_root: Path = DEFAULT_RUNS_ROOT) -> tuple[Path, dict]:
-    if path.is_symlink() or not path.is_file() or expected is not None and not _digest(expected):
+    if path.is_symlink() or not path.is_file():
         raise ValueError("Expected a regular file and an optional SHA-256")
     with path.open("rb") as stream:
         raw = stream.read(_MAX_BYTES + 1)
+    return publish_review(raw, browser=browser, expected=expected, runs_root=runs_root)
+
+
+def publish_review(raw: bytes, *, browser: bool, runs_root: Path, expected: str | None = None) -> tuple[Path, dict]:
+    """Validate the same bytes for a live VM run and a later offline import."""
+    if expected is not None and not _digest(expected):
+        raise ValueError("Invalid reference digest")
     if len(raw) > _MAX_BYTES:
         raise ValueError("VM record exceeds size limit")
     evidence = _review(raw, browser, expected)
     with record_run(VM_REPORT, runs_root=runs_root) as run:
-        manifest = dict(run.manifest(utc_now()), mode="browser" if browser else "server",
+        manifest = dict(run.manifest(utc_now()), audit_schema=AUDIT_SCHEMA, mode="browser" if browser else "server",
                         source_sha256=hashlib.sha256(raw).hexdigest(), expected_sha256=expected)
         result = _result(manifest, evidence)
         publish_artifacts(run.directory, {

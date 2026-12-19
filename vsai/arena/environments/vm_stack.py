@@ -12,6 +12,7 @@ import subprocess
 
 from .vm_runtime import stage_python
 
+AUDIT_SCHEMA = "request-v1"
 _PHASES = ("ready", "change", "verify", "repeat", "verify")
 _IMAGES = ("baseline", "change", "restored", "repeat", None)
 _FILES = ("web/observation_model.py", "arena/environments/stack_contracts.py",
@@ -82,6 +83,41 @@ def check_response(line: bytes, phase: str, previous: list[dict], *, browser: bo
     return dict(phase=phase, **canonical)
 
 
+def check_saved_audit(record: dict, entries: list) -> None:
+    """Match independent SQLite projections to already validated observations."""
+    if not isinstance(entries, list) or any(
+        not isinstance(entry, list) or len(entry) != 5 or type(entry[4]) is not int
+        or not all(isinstance(field, str) for field in entry[:4]) for entry in entries
+    ):
+        raise ValueError("Malformed audit projection")
+    events = [tuple(entry) for entry in entries]
+    if "ui" in record:
+        from .vm_browser import check_audit
+        check_audit(events, "owner", record["responses"])
+        return
+    # The server-only observations contain IDs and codes. Method and path come from the workflow.
+    route = f"/api/work-items/{record['item']}"
+    requests = [("anonymous", "POST", "/api/auth/login"), ("owner", "GET", route),
+                ("owner", "PATCH", route), ("owner", "GET", route)]
+    expected = [(response[0], actor, method, target, response[1])
+                for response, (actor, method, target) in zip(record["responses"], requests)]
+    count = 4 if record["phase"] in ("change", "repeat") else 0
+    if events != expected or len(events) != count or len(record["responses"]) != count:
+        raise ValueError("HTTP and audit history differ")
+
+
+def _project_audit(events: list, owner: str) -> list:
+    # Login sets the cookie on its response. Do not serialize the account, cookie or body.
+    if not owner or owner == "anonymous":
+        raise ValueError("Ambiguous audit owner")
+    entries = []
+    for rid, actor, method, path, status in events:
+        if actor not in ("anonymous", owner):
+            raise ValueError("Unexpected audit actor")
+        entries.append([rid, "owner" if actor == owner else "anonymous", method, path, status])
+    return entries
+
+
 def _inspect(path: Path, record: dict) -> tuple[dict, tuple]:
     if hashlib.sha256(path.read_bytes()).hexdigest() != record["sha256"]:
         raise ValueError("Guest and extracted database digests differ")
@@ -99,17 +135,8 @@ def _inspect(path: Path, record: dict) -> tuple[dict, tuple]:
             raise ValueError("Unexpected session state")
         events = db.execute("SELECT request_id,actor_role_id,method,path,status_code FROM audit_events "
                             "ORDER BY event_seq").fetchall()
-        route = f"/api/work-items/{item}"
-        # The audit actor comes from the incoming cookie. Login sets the first cookie on its response.
-        requests = [("anonymous", "POST", "/api/auth/login"), (row[0], "GET", route),
-                    (row[0], "PATCH", route), (row[0], "GET", route)]
-        expected = [(response[0], actor, method, target, response[1])
-                    for response, (actor, method, target) in zip(record["responses"], requests)]
-        if "ui" in record:
-            from .vm_browser import check_audit
-            check_audit(events, row[0], record["responses"])
-        elif events != expected or len(events) != (4 if changed else 0):
-            raise ValueError("HTTP and audit history differ")
+        entries = _project_audit(events, row[0])
+        check_saved_audit(record, entries)
         # Only the selected item's status and update time may change. Keep the other data local.
         stable = (
             db.execute("SELECT * FROM users ORDER BY role_id").fetchall(),
@@ -118,7 +145,7 @@ def _inspect(path: Path, record: dict) -> tuple[dict, tuple]:
             db.execute("SELECT synthetic_resource_id,title,description,scope,owner_role_id,team_id "
                        "FROM work_items WHERE item_id=?", (item,)).fetchone(),
         )
-        return dict(status=row[1], audit_count=len(events), session_count=len(sessions)), stable
+        return dict(status=row[1], audit_count=len(events), session_count=len(sessions), audit_events=entries), stable
 
 
 def inspect_disk(root: Path, records: list[dict]) -> None:

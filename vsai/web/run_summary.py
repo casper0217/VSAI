@@ -214,9 +214,9 @@ def summarize_run(directory: str | Path, config: SummaryConfig | None = None,
     if layout == VM_REPORT:
         if config.provider != "offline" or expected_settings_sha256 is not None:
             raise OfflineOnlyError("VM reviews are offline only")
-        from vsai.web.vm_report import SCOPE_LIMIT
+        from vsai.web.vm_report import scope_limit
         ok = result["state"] == "consistent"
-        return RunSummary(provider="offline", model=None, facts=result["facts"] + " " + SCOPE_LIMIT,
+        return RunSummary(provider="offline", model=None, facts=result["facts"] + " " + scope_limit(result),
                           case_sha256=digest, status="ok" if ok else "held", blocked_by=result["reason"],
                           evidence_check="saved_vm_record_consistent" if ok else "vm_review_held")
     if layout == LOCAL_REPORT and config.provider == "openai":

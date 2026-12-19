@@ -34,9 +34,21 @@ def trace(browser=True):
         elif changed:
             row["responses"] = [[phase + "-login", 200, None, None], [phase + "-before", 200, 42, "open"],
                                 [phase + "-update", 200, 42, "in_progress"], [phase + "-after", 200, 42, "in_progress"]]
+        row["audit_events"] = []
+        if changed and browser:
+            row["audit_events"] = [[r[0], "anonymous" if i < 2 else "owner", *r[1:4]]
+                                   for i, r in enumerate(row["responses"])]
+            row["audit_events"][-2:] = row["audit_events"][-2:][::-1]
+        elif changed:
+            row["audit_events"] = [
+                [phase + "-login", "anonymous", "POST", "/api/auth/login", 200],
+                [phase + "-before", "owner", "GET", "/api/work-items/42", 200],
+                [phase + "-update", "owner", "PATCH", "/api/work-items/42", 200],
+                [phase + "-after", "owner", "GET", "/api/work-items/42", 200],
+            ]
         row["audit_count"] = len(row["responses"])
         steps.append(row)
-    data = dict(qemu="10.2.1", acceleration="tcg", guest_interfaces=["lo"], same_boot=True,
+    data = dict(audit_schema="request-v1", qemu="10.2.1", acceleration="tcg", guest_interfaces=["lo"], same_boot=True,
                 memory_and_disk=["BASELINE", "MODIFIED", "BASELINE", "MODIFIED", "BASELINE"],
                 workflow=steps, kernel_sha256="e"*64, initrd_sha256="f"*64,
                 disk_checked_after_shutdown=True, elapsed_seconds=50.5)
@@ -64,7 +76,9 @@ def test_success_round_trip_and_scope(tmp_path, browser):
     assert result["counts"] == dict(responses=26 if browser else 8, screen_checks=8 if browser else None, restores=2)
     assert (folder / "vm_evidence.json").read_bytes() == raw
     report = (folder / "report.md").read_text()
-    assert "지정한 기준과 일치" in report and "개별 감사 행" in report
+    assert "지정한 기준과 일치" in report and "요청별 대조" in report
+    assert result["audit_matched"] == result["counts"]["responses"]
+    assert "개별 감사 행은 저장본에 없어" not in report
     assert ("화면 상태는 확인하지 않았습니다" in report) == (not browser)
     assert "| 두 번째 복원 | 열림 | 0 | 0 |" in report
     summary = summarize_run(folder)
@@ -182,3 +196,119 @@ def test_cli_exit_status_and_path_boundaries(tmp_path, monkeypatch, capsys):
     source.write_bytes(b"x"*65537)
     with pytest.raises(ValueError):
         write_report(source, runs_root=tmp_path)
+
+
+@pytest.mark.parametrize("browser", [True, False])
+@pytest.mark.parametrize("fault", ["wrong_id", "other_round", "duplicate", "actor", "method", "path",
+                                   "code", "float", "extra_field", "reorder", "swap_ids", "after_restore"])
+def test_same_count_does_not_prove_audit_identity(tmp_path, browser, fault):
+    data = trace(browser)
+    rows = data["workflow"][3]["audit_events"]
+    i = 7 if browser else 2
+    if fault == "duplicate":
+        rows[i] = rows[i-1].copy()
+    elif fault == "reorder":
+        rows[i], rows[i+1] = rows[i+1], rows[i]
+    elif fault == "swap_ids":
+        rows[i][0], rows[i+1][0] = rows[i+1][0], rows[i][0]
+    elif fault == "extra_field":
+        rows[i].append("private-marker")
+    elif fault == "after_restore":
+        data["workflow"][4]["audit_events"].append(rows[0])
+    else:
+        column, value = {"wrong_id": (0, "other"), "other_round": (0, data["workflow"][1]["audit_events"][i][0]),
+                         "actor": (1, "anonymous"), "method": (2, "GET"), "path": (3, "/private-marker"),
+                         "code": (4, 500), "float": (4, 200.0)}[fault]
+        rows[i][column] = value
+    folder, result = review(tmp_path, data, browser=browser)
+    assert result["reason"] == "audit_mismatch" and result["state"] == "mismatch"
+    assert "audit_matched" not in result and summarize_run(folder).status == "held"
+    assert all(b"private-marker" not in path.read_bytes() for path in folder.iterdir())
+
+
+@pytest.mark.parametrize("fault,reason", [("missing", "audit_missing"), ("dropped", "audit_missing"),
+                                         ("stripped", "audit_unavailable"), ("marker", "invalid"),
+                                         ("schema", "invalid")])
+def test_cannot_downgrade_to_counts_only(tmp_path, fault, reason):
+    data = trace()
+    if fault == "missing":
+        del data["workflow"][0]["audit_events"]
+    if fault == "dropped":
+        data["workflow"][1]["audit_events"].pop()
+    if fault in ("marker", "stripped"):
+        del data["audit_schema"]
+    if fault == "stripped":
+        for step in data["workflow"]:
+            del step["audit_events"]
+    if fault == "schema":
+        data["audit_schema"] = "unknown"
+    folder, result = review(tmp_path, data)
+    assert result["reason"] == reason and summarize_run(folder).status == "held"
+
+
+def test_reordered_parallel_requests_need_their_own_ids(tmp_path):
+    data = trace()
+    rows = data["workflow"][1]["audit_events"]
+    for i in (2, 5, 8, 11):
+        rows[i], rows[i+1] = rows[i+1], rows[i]
+    assert review(tmp_path, data)[1]["audit_matched"] == 26
+    rows[2][0], rows[3][0] = rows[3][0], rows[2][0]
+    assert review(tmp_path, data)[1]["reason"] == "audit_mismatch"
+
+
+@pytest.mark.parametrize("mode", ["browser", "stack-a", "failure", "invalid", "storage_error"])
+def test_live_cli_publishes_exact_review_or_hold(tmp_path, monkeypatch, capsys, mode):
+    from vsai.arena.environments import vm_check
+
+    root = tmp_path / "runs"
+    if mode == "storage_error":
+        root.write_text("original")
+
+    def fake_check(*args, **kwargs):
+        if mode == "failure":
+            raise RuntimeError("Browser unverified at repeat/sign-in, HTTP [401]")
+        data = trace(kwargs["browser"])
+        if mode == "invalid":
+            data["workflow"][3]["audit_events"][0][0] = "private-marker"
+        return data
+
+    monkeypatch.setattr(vm_check, "check_vm", fake_check)
+    monkeypatch.setattr(sys, "argv", ["vm_check", "--kernel", "fixture", "--sha256", "a"*64,
+                                      "--stack-a" if mode == "stack-a" else "--browser", "--report-root", str(root)])
+    exit_code = vm_check.main()
+    out, err = capsys.readouterr()
+    if mode == "storage_error":
+        assert exit_code == 2 and not out and root.read_text() == "original"
+        return
+    folder, = root.iterdir()
+    assert str(folder / "report.md") in err
+    _, result = load_report(folder)
+    if mode in ("failure", "invalid"):
+        assert exit_code == 1 and not out and "private-marker" not in err
+        assert result["reason"] == ("login" if mode == "failure" else "audit_mismatch")
+        assert summarize_run(folder).status == "held"
+    else:
+        assert exit_code == 0 and out.encode() == (folder / "vm_evidence.json").read_bytes()
+        assert result["audit_matched"] == (26 if mode == "browser" else 8)
+
+
+def test_saved_rows_are_rechecked_even_if_artifact_and_source_hashes_are_replaced(tmp_path):
+    folder, _ = review(tmp_path, trace())
+    path = folder / "vm_evidence.json"
+    data = json.loads(path.read_bytes())
+    data["workflow"][1]["audit_events"][0][4] = 200
+    path.write_text(json.dumps(data))
+    digest = sha256(path.read_bytes()).hexdigest()
+    for name in ("result.json", "manifest.json"):
+        doc = folder / name
+        previous = json.loads(doc.read_bytes())["source_sha256"]
+        doc.write_text(doc.read_text().replace(previous, digest))
+    doc = folder / "report.md"
+    doc.write_text(doc.read_text().replace(previous, digest))
+    status = folder / "run_status.json"
+    saved = json.loads(status.read_bytes())
+    for name in saved["artifact_sha256"]:
+        saved["artifact_sha256"][name] = sha256((folder / name).read_bytes()).hexdigest()
+    status.write_text(json.dumps(saved))
+    with pytest.raises(ReportEvidenceError):
+        load_report(folder)
