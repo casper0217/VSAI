@@ -6,6 +6,11 @@
 
 ---
 
+## 2026-12-19 · 두 실행 경로의 경계
+
+- **Arena**　[VM 검사](vsai/arena/environments/vm_check.py)는 별도 실행하는 선택 도구다. 네트워크 카드와 공유 폴더 없이 Linux를 부팅해 메모리와 임시 디스크의 시험 값을 복원한다. [실행 조건과 한계](docs/arena-vm.md)에 따른다. 아직 제품이나 웹앱을 VM 안에서 실행하지 않는다.
+- **제품**　[라우터](vsai/core/skill_router.py)가 검색 후보와 선택 자료를 구분한다. [모델 호출부](vsai/core/llm_client.py)에서 요청을 구성한 시점까지 확인한다. [참고 자료 기록](vsai/core/report_references.py)을 문서와 저장본에서 대조한 뒤 대시보드에 표시한다. 모델 수신과 판단 기여는 추정하지 않는다.
+
 ## 1. 전체 프로젝트 통합 아키텍처 (제품 VSAI ↔ 연구 플랫폼 Arena)
 
 ```mermaid
