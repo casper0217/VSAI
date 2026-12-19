@@ -87,3 +87,23 @@ def test_unusable_url_header_is_not_retained(value):
     assert event.request.redacted_headers == (("location", "[REDACTED]"),)
     assert event.response.security_headers == event.request.redacted_headers
     assert NormalizedObservationBundle.model_validate_json(bundle.model_dump_json()) == bundle
+
+
+@pytest.mark.parametrize("field", ["event_id", "tls_protocol", "collected_at_utc", "method"])
+def test_metadata_masks_inline_private_data_and_preserves_legacy_values(field):
+    raw = legacy_record("Accept", "application/json")
+    event = raw["network_events"][0]
+    event["tls_protocol"] = "TLSv1.3"
+    destination = {"collected_at_utc": raw, "method": event["request"]}.get(field, event)
+    baseline = NormalizedObservationBundle.model_validate(raw)
+    saved = baseline.model_dump(mode="json")
+    stored = saved["network_events"][0]
+    assert saved["collected_at_utc"] == raw["collected_at_utc"]
+    assert stored["event_id"] == "event-1"
+    assert stored["request"]["method"] == "GET"
+    assert stored["tls_protocol"] == "TLSv1.3"
+    destination[field] = "sample-private@example.test"
+    bundle = NormalizedObservationBundle.model_validate(raw)
+    assert "sample-private" not in bundle.model_dump_json()
+    assert audit_observation_bundle_protection(bundle)["passed"]
+    assert NormalizedObservationBundle.model_validate_json(bundle.model_dump_json()) == bundle

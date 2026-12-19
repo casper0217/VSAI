@@ -24,7 +24,9 @@ jobs:
           cache-dependency-path: vsai/requirements.txt
       - name: Install Python dependencies
         run: python -m pip install -r vsai/requirements.txt
-      - name: Run offline regression subset
-        run: python -m pytest -q --strict-markers -m fast
+      - name: Verify installed dependencies
+        run: python -m pip check
+      - name: Run fast tests with Linux network, file and resource restrictions
+        run: python -I -B -S vsai/web/offline_checks.py
       - name: Run existing static checks
         run: python -m vsai.acip.sast_cli --target vsai --fail-on-high

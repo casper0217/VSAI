@@ -4,11 +4,13 @@ import hashlib
 import json
 import re
 import sqlite3
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal
 
-from vsai.acip.kb_sync import load_synced_kb
+from vsai.acip.kb_sync import cwe_skills_from_root, kev_skills_from_catalog, load_synced_kb, read_catalog_json
 from vsai.core.skill_loader import Skill, SkillLoader
 from vsai.knowledge.schemas import (
     KnowledgeCategory,
@@ -28,7 +30,86 @@ CWE_ID_RE = re.compile(r"\bCWE-\d+\b", re.IGNORECASE)
 CVE_ID_RE = re.compile(r"\bCVE-\d{4}-\d{4,}\b", re.IGNORECASE)
 OWASP_ID_RE = re.compile(r"\bA\d{2}(?::\d{4})?\b", re.IGNORECASE)
 
-_LOCAL_SOURCE_META_CACHE: dict[str, dict[str, str]] = {}
+
+@dataclass(frozen=True)
+class SourceCheck:
+    status: Literal["missing", "unreadable", "invalid", "not_indexed", "mismatch", "partial", "matched"]
+    metadata: dict[str, str]
+    source_count: int | None
+    matched_count: int
+
+    @property
+    def indexed_metadata(self) -> dict[str, str]:
+        if self.status in {"matched", "partial"}:
+            return self.metadata
+        return {**self.metadata, "version": "UNKNOWN", "source_released_at_utc": "UNKNOWN",
+                "verification_status": "unverified_unknown"}
+
+
+def _check_source(kind: str, path: Path, indexed: list[Skill]) -> SourceCheck:
+    """Hash, parse and compare the same bytes. Never open a path supplied by an index row."""
+    kev = kind == "cisa_kev"
+    meta = {
+        "version": "UNKNOWN", "source_released_at_utc": "UNKNOWN", "collected_at_utc": "UNKNOWN",
+        "license": "US Public Domain (CISA)" if kev else "MITRE CWE Terms of Use",
+        "verification_status": "unverified_unknown", "source_file_sha256": "UNKNOWN",
+    }
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return SourceCheck("missing", meta, None, 0)
+    except OSError:
+        return SourceCheck("unreadable", meta, None, 0)
+    meta["source_file_sha256"] = hashlib.sha256(data).hexdigest()
+    try:
+        if kev:
+            catalog = read_catalog_json(data)
+            version = catalog.get("catalogVersion")
+            released = catalog.get("dateReleased")
+            records = kev_skills_from_catalog(catalog, path)
+            if len(records) != len(catalog["vulnerabilities"]):
+                raise ValueError("incomplete catalog")
+        else:
+            root = ET.fromstring(data)
+            if root.tag.rsplit("}", 1)[-1] != "Weakness_Catalog":
+                raise ValueError("invalid catalog")
+            version = root.get("Version")
+            released = root.get("Date")
+            records = cwe_skills_from_root(root, path)
+            if len(records) != sum(e.tag.rsplit("}", 1)[-1] == "Weakness" for e in root.iter()):
+                raise ValueError("incomplete catalog")
+        by_id = {s.id: s for s in records}
+        if not records or len(by_id) != len(records):
+            raise ValueError("empty or duplicate source")
+    except (ValueError, TypeError, AttributeError, ET.ParseError, LookupError, RecursionError):
+        return SourceCheck("invalid", meta, None, 0)
+
+    if isinstance(version, str) and re.fullmatch(r"[0-9]+(?:[.][0-9]+)*", version):
+        meta["version"] = ("CISA-KEV-" if kev else "CWE-v") + version
+        meta["verification_status"] = "verified_from_source_file"
+    if isinstance(released, str) and released.strip():
+        meta["source_released_at_utc"] = released if kev else f"{released}T00:00:00Z"
+    # Relocating the raw files should not invalidate the derived record.
+    matched = sum(s.id in by_id and s.model_copy(update={"source_path": str(path)}) == by_id[s.id]
+                  for s in indexed)
+    if not indexed:
+        status = "not_indexed"
+    elif matched < len(indexed):
+        status = "mismatch"
+    elif matched < len(records):
+        status = "partial"
+    else:
+        status = "matched"
+    return SourceCheck(status, meta, len(records), matched)
+
+
+def check_index_sources(
+    skills: list[Skill], *,
+    kev_json_path: str | Path = "data/kb/kev.json",
+    cwe_xml_path: str | Path = "data/kb/cwec_v5.0.xml",
+) -> dict[str, SourceCheck]:
+    return {kind: _check_source(kind, Path(path), [s for s in skills if s.id.startswith(kind + "_")])
+            for kind, path in (("cisa_kev", kev_json_path), ("mitre_cwe", cwe_xml_path))}
 
 
 def inspect_local_kb_source_metadata(
@@ -36,70 +117,9 @@ def inspect_local_kb_source_metadata(
     kev_json_path: str | Path = "data/kb/kev.json",
     cwe_xml_path: str | Path = "data/kb/cwec_v5.0.xml",
 ) -> dict[str, dict[str, str]]:
-    """로컬 공식 원문 파일(data/kb/kev.json, cwec_v5.0.xml)에서 실제 버전·배포시점·파일 해시를 검증한다.
-
-    원문 파일이 없거나 파싱할 수 없으면 추정하지 않고 'UNKNOWN'으로 기록한다.
-    """
-    cache_key = f"{Path(kev_json_path).resolve()}|{Path(cwe_xml_path).resolve()}"
-    if cache_key in _LOCAL_SOURCE_META_CACHE:
-        return _LOCAL_SOURCE_META_CACHE[cache_key]  # type: ignore[return-value]
-
-    kev_meta: dict[str, str] = {
-        "version": "UNKNOWN",
-        "source_released_at_utc": "UNKNOWN",
-        "collected_at_utc": "UNKNOWN",
-        "license": "US Public Domain (CISA)",
-        "verification_status": "unverified_unknown",
-        "source_file_sha256": "UNKNOWN",
-    }
-    kp = Path(kev_json_path)
-    if kp.is_file():
-        try:
-            raw_bytes = kp.read_bytes()
-            data = json.loads(raw_bytes.decode("utf-8"))
-            cat_ver = str(data.get("catalogVersion") or "").strip()
-            rel_dt = str(data.get("dateReleased") or "").strip()
-            kev_meta["version"] = f"CISA-KEV-{cat_ver}" if cat_ver else "UNKNOWN"
-            # 원본 배포 시점(dateReleased)과 실제 로컬 수집 시점(미기록 -> UNKNOWN)을 엄격 분리
-            kev_meta["source_released_at_utc"] = rel_dt or "UNKNOWN"
-            kev_meta["collected_at_utc"] = "UNKNOWN"
-            kev_meta["source_file_sha256"] = compute_content_sha256(raw_bytes.decode("utf-8"))
-            kev_meta["verification_status"] = "verified_from_source_file" if cat_ver else "unverified_unknown"
-        except Exception:
-            pass
-
-    cwe_meta: dict[str, str] = {
-        "version": "UNKNOWN",
-        "source_released_at_utc": "UNKNOWN",
-        "collected_at_utc": "UNKNOWN",
-        "license": "MITRE CWE Terms of Use",
-        "verification_status": "unverified_unknown",
-        "source_file_sha256": "UNKNOWN",
-    }
-    cp = Path(cwe_xml_path)
-    if cp.is_file():
-        try:
-            head = cp.read_text(encoding="utf-8", errors="ignore")[:1024]
-            vm = re.search(r'Version="([^"]+)"', head)
-            dm = re.search(r'Date="([^"]+)"', head)
-            if vm:
-                cwe_meta["version"] = f"CWE-v{vm.group(1)}"
-            if dm:
-                cwe_meta["source_released_at_utc"] = f"{dm.group(1)}T00:00:00Z"
-            cwe_meta["collected_at_utc"] = "UNKNOWN"
-            import hashlib
-            h = hashlib.sha256()
-            with cp.open("rb") as fh:
-                for chunk in iter(lambda: fh.read(65536), b""):
-                    h.update(chunk)
-            cwe_meta["source_file_sha256"] = h.hexdigest()
-            cwe_meta["verification_status"] = "verified_from_source_file" if vm else "unverified_unknown"
-        except Exception:
-            pass
-
-    out = {"cisa_kev": kev_meta, "mitre_cwe": cwe_meta}
-    _LOCAL_SOURCE_META_CACHE[cache_key] = out  # type: ignore[assignment]
-    return out
+    """Inspect current source files without attributing their versions to unrelated index rows."""
+    checks = check_index_sources([], kev_json_path=kev_json_path, cwe_xml_path=cwe_xml_path)
+    return {kind: check.metadata for kind, check in checks.items()}
 
 
 def _extract_canonical_ids(text: str, extra: str = "") -> list[str]:
@@ -119,7 +139,9 @@ def skill_to_knowledge_document(
     local_source_meta: dict[str, dict[str, str]] | None = None,
 ) -> SecurityKnowledgeDocument:
     """기존 Skill 객체(MITRE CWE 984 / CISA KEV 1815 / 자체 Skill 20)를 provenance·무결성 해시 포함 문서로 변환."""
-    src_meta = local_source_meta if local_source_meta is not None else inspect_local_kb_source_metadata()
+    src_meta = local_source_meta or {}
+    if not src_meta and skill.id.startswith(("mitre_cwe_", "cisa_kev_")):
+        src_meta = {k: v.indexed_metadata for k, v in check_index_sources([skill]).items()}
     sid = skill.id
     if sid.startswith("mitre_cwe_"):
         cat: KnowledgeCategory = "mitre_cwe"
@@ -216,16 +238,18 @@ def load_existing_2819_documents(
     docs: list[SecurityKnowledgeDocument] = []
     seen: set[str] = set()
 
-    for sk in load_synced_kb(kb_index_path):
+    synced = load_synced_kb(kb_index_path)
+    metadata = {k: v.indexed_metadata for k, v in check_index_sources(synced).items()} if synced else {}
+    for sk in synced:
         if sk.id not in seen:
             seen.add(sk.id)
-            docs.append(skill_to_knowledge_document(sk))
+            docs.append(skill_to_knowledge_document(sk, local_source_meta=metadata))
 
     loader = SkillLoader(skills_dir)
     for sk in loader.load_all():
         if sk.id not in seen:
             seen.add(sk.id)
-            docs.append(skill_to_knowledge_document(sk))
+            docs.append(skill_to_knowledge_document(sk, local_source_meta=metadata))
 
     return docs
 

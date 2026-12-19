@@ -1,7 +1,19 @@
-"""Keep the fast suite independent of external services during test execution."""
+"""Identify the selected fast suite and keep it independent of external services."""
+import hashlib
 import socket
 
 import pytest
+
+
+def pytest_collection_finish(session):
+    """Compare selections across checkouts without publishing test parameters."""
+    if session.config.getoption("markexpr") != "fast":
+        return
+    terminal = session.config.pluginmanager.get_plugin("terminalreporter")
+    if terminal is not None:
+        ids = sorted(item.nodeid for item in session.items)
+        digest = hashlib.sha256("\0".join(ids).encode("utf-8")).hexdigest()
+        terminal.write_line(f"Fast selection: count={len(ids)} sha256={digest}")
 
 
 @pytest.fixture(autouse=True)

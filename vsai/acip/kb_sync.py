@@ -2,11 +2,16 @@ from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
+import os
 import re
+import tempfile
+import warnings
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from vsai.core.skill_loader import Skill
 from vsai.core.skill_router import SkillRouter
@@ -32,8 +37,10 @@ def _strip_ns(tag: str) -> str:
 
 def parse_mitre_cwe_xml(xml_path: str | Path, max_items: int | None = None) -> list[Skill]:
     """MITRE 공식 CWE XML(cwec_v4.*.xml)을 파싱해 Skill 지식 객체 목록으로 변환."""
-    tree = ET.parse(Path(xml_path))
-    root = tree.getroot()
+    return cwe_skills_from_root(ET.parse(Path(xml_path)).getroot(), xml_path, max_items)
+
+
+def cwe_skills_from_root(root: ET.Element, xml_path: str | Path, max_items: int | None = None) -> list[Skill]:
     skills: list[Skill] = []
 
     for elem in root.iter():
@@ -127,7 +134,11 @@ def parse_mitre_cwe_csv(csv_path: str | Path, max_items: int | None = None) -> l
 
 def parse_cisa_kev_json(json_path: str | Path, max_items: int | None = None) -> list[Skill]:
     """CISA KEV 공식 JSON(known_exploited_vulnerabilities.json)을 파싱해 Skill 목록으로 변환."""
-    raw: dict[str, Any] = json.loads(Path(json_path).read_text(encoding="utf-8"))
+    raw = read_catalog_json(Path(json_path).read_bytes())
+    return kev_skills_from_catalog(raw, json_path, max_items)
+
+
+def kev_skills_from_catalog(raw: dict[str, Any], json_path: str | Path, max_items: int | None = None) -> list[Skill]:
     vulns = raw.get("vulnerabilities") or []
     skills: list[Skill] = []
 
@@ -166,6 +177,79 @@ def parse_cisa_kev_json(json_path: str | Path, max_items: int | None = None) -> 
     return skills
 
 
+@dataclass(frozen=True)
+class IndexSnapshot:
+    status: Literal["missing", "unreadable", "invalid", "empty", "valid"]
+    skills: tuple[Skill, ...] = ()
+    sha256: str | None = None
+    reason: str | None = None
+
+
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("duplicate JSON key")
+    return obj
+
+
+def read_catalog_json(data: bytes) -> dict[str, Any]:
+    catalog = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_keys)
+    if not isinstance(catalog, dict) or not isinstance(catalog.get("vulnerabilities"), list):
+        raise ValueError("Invalid KEV catalog")
+    if "count" in catalog and (type(catalog["count"]) is not int
+                               or catalog["count"] != len(catalog["vulnerabilities"])):
+        raise ValueError("Incorrect KEV catalog count")
+    return catalog
+
+
+def _validate_record(item: dict[str, Any]) -> Skill:
+    skill = Skill.model_validate(item, strict=True)
+    if (not re.fullmatch(r"(?:mitre_cwe_[0-9]+|cisa_kev_cve_[0-9]{4}_[0-9]{4,})", skill.id)
+            or skill.access_level not in {"standard", "restricted"}
+            or not all(v.strip() for v in (skill.title, skill.body, skill.owasp, skill.source_path))
+            or item.keys() - Skill.model_fields.keys()):
+        raise ValueError("invalid synchronized record")
+    # JSON escape sequences can decode to lone surrogates that break hashing/output.
+    skill.model_dump_json()
+    return skill
+
+
+def read_index(index_path: str | Path = "logs/kb_index.json") -> IndexSnapshot:
+    """Read one complete index. Never expose raw records or filesystem errors in diagnostics."""
+    path = Path(index_path)
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return IndexSnapshot("unreadable" if path.is_symlink() else "missing")
+    except OSError:
+        return IndexSnapshot("unreadable")
+    digest = hashlib.sha256(data).hexdigest()
+    try:
+        rows = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_keys)
+    except (ValueError, RecursionError):
+        return IndexSnapshot("invalid", sha256=digest, reason="invalid_json")
+    if not isinstance(rows, list):
+        return IndexSnapshot("invalid", sha256=digest, reason="expected_list")
+    if not rows:
+        return IndexSnapshot("empty", sha256=digest)
+    try:
+        skills = tuple(_validate_record(row) for row in rows)
+    except ValueError:
+        return IndexSnapshot("invalid", sha256=digest, reason="invalid_record")
+    if len({s.id for s in skills}) != len(skills):
+        return IndexSnapshot("invalid", sha256=digest, reason="duplicate_id")
+    return IndexSnapshot("valid", skills, digest)
+
+
+def load_synced_kb(index_path: str | Path = "logs/kb_index.json") -> list[Skill]:
+    snapshot = read_index(index_path)
+    if snapshot.status not in {"valid", "missing"}:
+        warnings.warn(f"KB index {snapshot.status} ({snapshot.reason or 'no_records'}). "
+                      "Synchronized records excluded. Run python -m vsai.knowledge.inventory.",
+                      RuntimeWarning, stacklevel=2)
+    return list(snapshot.skills)
+
+
 def sync_kb_to_index(
     skills: list[Skill],
     index_path: str | Path = "logs/kb_index.json",
@@ -175,42 +259,28 @@ def sync_kb_to_index(
     idx_file = Path(index_path)
     idx_file.parent.mkdir(parents=True, exist_ok=True)
 
-    # 기존 인덱스가 있으면 ID 기준으로 병합(upsert)
-    merged: dict[str, dict[str, Any]] = {}
-    if idx_file.exists():
-        try:
-            existing = json.loads(idx_file.read_text(encoding="utf-8"))
-            for item in existing:
-                if isinstance(item, dict) and "id" in item:
-                    merged[item["id"]] = item
-        except Exception:
-            pass
+    snapshot = read_index(idx_file)
+    if snapshot.status in {"unreadable", "invalid"} or idx_file.is_symlink():
+        raise ValueError("Cannot update an unreadable, invalid or linked KB index")
+    merged = {s.id: s for s in snapshot.skills}
+    for skill in skills:
+        merged[skill.id] = _validate_record(skill.model_dump())
 
-    for s in skills:
-        merged[s.id] = s.model_dump()
-
-    all_skills = [Skill(**v) for v in merged.values()]
-    idx_file.write_text(
-        json.dumps([s.model_dump() for s in all_skills], ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
+    all_skills = list(merged.values())
+    # Publish only a fully written file, keeping the previous index on failure.
+    tmp = tempfile.NamedTemporaryFile(dir=idx_file.parent, delete=False, mode="w", encoding="utf-8")
+    temp_path = Path(tmp.name)
+    try:
+        with tmp:
+            json.dump([s.model_dump() for s in all_skills], tmp, ensure_ascii=False, indent=2)
+        os.replace(temp_path, idx_file)
+    finally:
+        temp_path.unlink(missing_ok=True)
 
     if use_chroma and all_skills:
         SkillRouter(all_skills, use_chroma=True)
 
     return {"added_or_updated": len(skills), "total_indexed": len(all_skills)}
-
-
-def load_synced_kb(index_path: str | Path = "logs/kb_index.json") -> list[Skill]:
-    """동기화된 오프라인 MITRE/CISA 지식 베이스 로드."""
-    idx_file = Path(index_path)
-    if not idx_file.exists():
-        return []
-    try:
-        raw = json.loads(idx_file.read_text(encoding="utf-8"))
-        return [Skill(**item) for item in raw]
-    except Exception:
-        return []
 
 
 def main() -> None:

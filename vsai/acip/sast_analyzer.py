@@ -29,6 +29,76 @@ def _is_unsafe_sql_expr(node: ast.AST) -> bool:
     return False
 
 
+def _fixed_sql_fragments(scope: ast.AST, query: ast.Name) -> bool:
+    """Prove a local string is assembled solely from literals. Unknown uses fail closed.
+
+    A separate bind argument alone cannot prove the SQL text is fixed. Only
+    accept local literal lists that never escape or receive computed values.
+    """
+    if not isinstance(scope, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        return False
+    nodes = list(ast.walk(scope))
+    # Do not infer through other scopes or implicit bindings.
+    if any(n is not scope and isinstance(n, (
+        ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda, ast.Global,
+        ast.Nonlocal, ast.Match, ast.Import, ast.ImportFrom, ast.ExceptHandler,
+    )) for n in nodes):
+        return False
+
+    if any(isinstance(n, ast.Name) and n.id in {"locals", "vars", "exec", "eval"} for n in nodes):
+        return False
+
+    def literal(expr: ast.AST) -> bool:
+        return isinstance(expr, ast.Constant) and isinstance(expr.value, str)
+
+    def initial(name: str) -> tuple[ast.Name, ast.expr] | None:
+        if any(isinstance(n, ast.arg) and n.arg == name for n in nodes):
+            return None
+        for stmt in scope.body:
+            if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+                target = stmt.targets[0]
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                target = stmt.target
+            else:
+                continue
+            if isinstance(target, ast.Name) and target.id == name and stmt.lineno < query.lineno:
+                return target, stmt.value
+        return None
+
+    def fixed_list(arg: ast.Name) -> bool:
+        init = initial(arg.id)
+        if not init or not isinstance(init[1], ast.List) or not all(map(literal, init[1].elts)):
+            return False
+        allowed = {init[0], arg}
+        for n in nodes:
+            if isinstance(n, ast.If) and isinstance(n.test, ast.Name):
+                allowed.add(n.test)
+            if (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+                    and n.func.attr == "append" and isinstance(n.func.value, ast.Name)
+                    and len(n.args) == 1 and literal(n.args[0]) and not n.keywords):
+                allowed.add(n.func.value)
+        return all(n in allowed for n in nodes if isinstance(n, ast.Name) and n.id == arg.id)
+
+    def fixed_text(expr: ast.expr) -> bool:
+        if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+            return fixed_text(expr.left) and fixed_text(expr.right)
+        if (isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute)
+                and expr.func.attr == "join" and literal(expr.func.value)
+                and len(expr.args) == 1 and isinstance(expr.args[0], ast.Name) and not expr.keywords):
+            return fixed_list(expr.args[0])
+        return literal(expr)
+
+    init = initial(query.id)
+    if not init or not literal(init[1]):
+        return False
+    allowed = {init[0], query}
+    for n in nodes:
+        if (isinstance(n, ast.AugAssign) and isinstance(n.target, ast.Name)
+                and n.target.id == query.id and isinstance(n.op, ast.Add) and fixed_text(n.value)):
+            allowed.add(n.target)
+    return all(n in allowed for n in nodes if isinstance(n, ast.Name) and n.id == query.id)
+
+
 def _expr_references_any(node: ast.AST, names: set[str]) -> bool:
     """표현식 내부에 오염된 변수명이 참조되는지 검사."""
     return any(isinstance(sub, ast.Name) and sub.id in names for sub in ast.walk(node))
@@ -192,6 +262,7 @@ def analyze_python_source(
                 first_arg = node.args[0]
                 is_unsafe = _is_unsafe_sql_expr(first_arg) or (
                     isinstance(first_arg, ast.Name) and first_arg.id in unsafe_sql_vars
+                    and not (len(node.args) == 2 and _fixed_sql_fragments(scope, first_arg))
                 )
                 observations.append(
                     _make_obs(

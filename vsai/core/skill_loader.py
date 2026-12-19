@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from pathlib import Path
 from pydantic import BaseModel, Field
 
@@ -33,11 +34,14 @@ class SkillLoader:
         if include_synced_kb:
             from vsai.acip.kb_sync import load_synced_kb
 
-            existing_ids = {s.id for s in skills}
-            for kb_skill in load_synced_kb(kb_index_path):
-                if kb_skill.id not in existing_ids:
-                    skills.append(kb_skill)
+            return self.merge_synced(skills, load_synced_kb(kb_index_path))
         return skills
+
+    @staticmethod
+    def merge_synced(bundled: list[Skill], synced: Iterable[Skill]) -> list[Skill]:
+        """Keep bundled IDs first, including when inspecting a single index snapshot."""
+        existing_ids = {s.id for s in bundled}
+        return bundled + [s for s in synced if s.id not in existing_ids]
 
     @staticmethod
     def _parse_skill_file(path: Path) -> Skill:
