@@ -6,20 +6,34 @@ import json
 import os
 import tempfile
 import uuid
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
+
+from vsai.core.report_summary import describe_result, usable_page
+
+
+def _matches_summary(document: dict, markdown: bytes) -> bool:
+    # Compare the opening summary only. Page content later in the report is untrusted.
+    heading, _, body = markdown.replace(b"\r\n", b"\n").partition(b"\n\n")
+    if "report_counts" not in document:
+        return not body.startswith("## 한눈에 보는 점검 결과".encode())
+    return heading.startswith(b"# ") and body.startswith(describe_result(document).markdown().encode() + b"\n\n")
 
 
 def publish_result(report: Path, data: dict, *, ai_requested: bool, analysis_count: int) -> None:
     """Replace the pointer only after the Markdown and complete JSON are available."""
+    markdown = report.read_bytes()
     document = {
         **data,
         "report_name": report.name,
-        "report_sha256": hashlib.sha256(report.read_bytes()).hexdigest(),
+        "report_sha256": hashlib.sha256(markdown).hexdigest(),
         "run_id": os.environ.get("VSAI_DASHBOARD_RUN_ID") or uuid.uuid4().hex,
         "ai_requested": ai_requested,
         "analysis_count": analysis_count,
     }
+    if not _matches_summary(document, markdown):
+        raise ValueError("Report summary differs from the recorded counts")
     encoded = json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False)
     tmp = tempfile.NamedTemporaryFile(dir=report.parent, delete=False, mode="w", encoding="utf-8")
     path = Path(tmp.name)
@@ -60,22 +74,24 @@ def read_result(folder: Path, phase: str = "idle", run_id: str | None = None) ->
             return _empty("invalid")
 
     # Legacy reports lack a digest. Only show them as previously saved data.
-    if phase == "finished" or "report_sha256" in data or "run_id" in data:
+    if phase == "finished" or "report_sha256" in data or "run_id" in data or "report_counts" in data:
         name = data.get("report_name")
         if not isinstance(name, str) or Path(name).name != name or not name.endswith(".md"):
             return _empty("invalid")
         report = folder / name
         try:
-            if (report.is_symlink() or not report.is_file() or
-                    hashlib.sha256(report.read_bytes()).hexdigest() != data.get("report_sha256")):
+            if report.is_symlink() or not report.is_file():
                 return _empty("unverified")
-        except OSError:
+            markdown = report.read_bytes()
+            if hashlib.sha256(markdown).hexdigest() != data.get("report_sha256"):
+                return _empty("unverified")
+            if not _matches_summary(data, markdown):
+                return _empty("unverified")
+        except (OSError, ValueError):
             return _empty("unverified")
     info = {"state": "current" if phase == "finished" else "saved",
-            "saved_at": saved_at.isoformat()}
-    if not any(isinstance(s.get("url"), str) and s["url"].strip()
-               and type(s.get("status_code")) is int and 100 <= s["status_code"] <= 599
-               and not s.get("is_soft_404") for s in data["snapshots"]):
+            "saved_at": saved_at.isoformat(), "summary": asdict(describe_result(data))}
+    if not any(map(usable_page, data["snapshots"])):
         info["state"] = "no_data"
     data["result_info"] = info
     return data

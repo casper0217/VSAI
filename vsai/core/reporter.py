@@ -6,8 +6,13 @@ from pathlib import Path
 from vsai.acip.schemas import Evidence, Finding
 from vsai.core.ingestor import PageSnapshot
 from vsai.core.llm_client import PageAnalysisResult
+from vsai.core.report_summary import ReportSummary
 from vsai.core.session import RoleComparisonResult
 from vsai.core.skill_loader import Skill
+
+
+def _cell(value: str) -> str:
+    return " ".join(value.split()).replace("|", "&#124;").replace("<", "&lt;").replace(">", "&gt;") or "미기록"
 
 
 class MarkdownReporter:
@@ -27,6 +32,7 @@ class MarkdownReporter:
         acip_findings: list[Finding] | None = None,
         acip_evidences: dict[str, Evidence] | None = None,
         asm_diff: dict | None = None,
+        summary: ReportSummary | None = None,
     ) -> Path:
         now = datetime.now(timezone.utc)
         filename = f"vsai_report_{now.strftime('%Y%m%d_%H%M%S_%f')}.md"
@@ -46,15 +52,16 @@ class MarkdownReporter:
         lines: list[str] = [
             "# VSAI / ACIP v3.1 웹 보안 점검 리포트",
             "",
+            *([summary.markdown(), ""] if summary else []),
             f"- **생성 시각 (UTC):** {now.isoformat()}",
-            f"- **전수 수집 경로 수:** {len(snapshots)}건",
-            f"- **ACIP 증거 기반 판정 수:** {len(findings)}건",
-            f"- **LLM 심층 분석 수:** {len(analyses)}건",
+            f"- **저장된 페이지 기록:** {len(snapshots)}건",
+            f"- **전체 판정 기록:** {len(findings)}건",
+            f"- **AI 분석 결과 수:** {len(analyses)}건",
             f"- **로드된 Skill 모듈 (총 {len(skills)}개):** {skill_summary}",
             "",
             "---",
             "",
-            "## 1. 전수 수집 사이트 맵 요약 (1단계: Fast Discovery)",
+            "## 1. 페이지별 응답 기록",
             "",
             "| URL | HTTP | 누락 헤더 수 | 폼 수 | Discovery 점수 | 비고 |",
             "| :--- | :---: | :---: | :---: | :---: | :--- |",
@@ -74,7 +81,7 @@ class MarkdownReporter:
             global_cwes = {"CWE-693", "CWE-942"}
             endpoint_findings: list[Finding] = []
             seen_js_claims: set[tuple[str, str]] = set()
-            grouped_global: dict[tuple[str, str, str], list[str]] = {}
+            grouped_global: dict[tuple[str, str, str, str], list[str]] = {}
             for f in findings:
                 claim = (
                     evidences[f.evidence_ids[0]].claim
@@ -82,7 +89,7 @@ class MarkdownReporter:
                     else ""
                 )
                 if f.cwe_id in global_cwes:
-                    key = (f.cwe_id, f.status.value, claim)
+                    key = (f.cwe_id, f.status.value, claim, f.remediation)
                     grouped_global.setdefault(key, []).append(f.asset_id)
                 elif f.cwe_id in ("CWE-79", "CWE-798") and "JS 번들" in claim:
                     js_key = (f.cwe_id, claim)
@@ -97,23 +104,23 @@ class MarkdownReporter:
                     "",
                     "---",
                     "",
-                    "## 2. ACIP v3.1 객관적 증거 기반 취약점 판정 (Findings)",
+                    "## 2. 판정과 근거",
                     "",
                     "### 2.1 개별 엔드포인트 고유 이슈 (우선 검토)",
                     "",
-                    "| CWE | 상태 | 심각도 | 대상 URL | 근거 요약 (Evidence) |",
-                    "| :--- | :---: | :---: | :--- | :--- |",
+                    "| CWE | 상태 | 심각도 | 대상 URL | 근거 요약 | 권장 조치 |",
+                    "| :--- | :---: | :---: | :--- | :--- | :--- |",
                 ]
             )
             if not endpoint_findings:
-                lines.append("| - | - | - | - | 발견된 개별 엔드포인트 고유 이슈 없음 |")
+                lines.append("| - | - | - | - | 발견된 개별 엔드포인트 고유 이슈 없음 | - |")
             else:
                 for f in endpoint_findings:
                     ev_summary = ""
                     if f.evidence_ids and f.evidence_ids[0] in evidences:
                         ev_summary = evidences[f.evidence_ids[0]].claim
                     lines.append(
-                        f"| `{f.cwe_id}` | `{f.status.value}` | `{f.severity}` | `{f.asset_id}` | {ev_summary} |"
+                        f"| `{f.cwe_id}` | `{f.status.value}` | `{f.severity}` | `{f.asset_id}` | {_cell(ev_summary)} | {_cell(f.remediation)} |"
                     )
 
             if grouped_global:
@@ -122,13 +129,13 @@ class MarkdownReporter:
                         "",
                         "### 2.2 사이트 전역 공통 설정 이슈 (중복 요약)",
                         "",
-                        "| CWE | 상태 | 영향 경로 수 | 근거 요약 (Evidence) |",
-                        "| :--- | :---: | :---: | :--- |",
+                        "| CWE | 상태 | 영향 경로 수 | 근거 요약 | 권장 조치 |",
+                        "| :--- | :---: | :---: | :--- | :--- |",
                     ]
                 )
-                for (cwe_id, status_val, claim), urls in grouped_global.items():
+                for (cwe_id, status_val, claim, remediation), urls in grouped_global.items():
                     lines.append(
-                        f"| `{cwe_id}` | `{status_val}` | {len(urls)}건 | {claim} |"
+                        f"| `{cwe_id}` | `{status_val}` | {len(urls)}건 | {_cell(claim)} | {_cell(remediation)} |"
                     )
 
         lines.extend(
@@ -136,13 +143,13 @@ class MarkdownReporter:
                 "",
                 "---",
                 "",
-                "## 3. 선별 LLM 심층 분석 결과 (2단계: Deep Analysis)",
+                "## 3. AI 분석 결과",
                 "",
             ]
         )
 
         if not analyses:
-            lines.append("_LLM 심층 분석이 생략되었습니다 (`--skip-llm` 또는 분석 대상 없음)._")
+            lines.append(summary.ai if summary else "AI 분석 결과가 없습니다. 사유는 미확인입니다.")
             lines.append("")
         else:
             snap_by_url = {s.url: s for s in snapshots}

@@ -197,7 +197,7 @@ def test_dashboard_browser_shows_only_current_totals(tmp_path, monkeypatch, succ
             page.goto(str(client.base_url))
             expect(page.locator("#result-title")).to_contain_text("이전에 저장")
             expect(page.locator("#k-urls")).to_have_text("1")
-            expect(page.locator("#result-meta")).to_contain_text("미기록")
+            expect(page.locator("#result-ai")).to_contain_text("미기록")
             monkeypatch.setattr(subprocess, "run", worker)
             page.get_by_role("button", name="스캔 시작").click()
             expect(page.locator("#result-title")).to_have_text("점검 중입니다")
@@ -208,7 +208,7 @@ def test_dashboard_browser_shows_only_current_totals(tmp_path, monkeypatch, succ
                 expect(page.locator("#result-title")).to_contain_text("이번 점검 보고서")
                 expect(page.locator("#k-findings")).to_have_text("0")
                 expect(page.locator("#result-detail")).to_contain_text("안전 여부는 알 수 없습니다")
-                expect(page.locator("#result-meta")).to_contain_text("AI 분석 생략")
+                expect(page.locator("#result-ai")).to_contain_text("AI 분석 생략")
                 expect(page.locator("#tb-sitemap")).to_contain_text("new-example")
                 page.screenshot(path=tmp_path / "current.png")
                 page.get_by_role("button", name="4. 리포트", exact=False).click()
@@ -224,4 +224,54 @@ def test_dashboard_browser_shows_only_current_totals(tmp_path, monkeypatch, succ
             assert not errors
         finally:
             release.set()
+            browser.close()
+
+
+def test_partial_report_matches_the_browser_and_displays_actions(tmp_path):
+    from playwright.sync_api import expect, sync_playwright
+
+    from vsai.acip.schemas import Evidence, Finding, FindingStatus
+    from vsai.core.ingestor import PageSnapshot
+    from vsai.core.report_summary import describe_result
+    from vsai.core.reporter import MarkdownReporter
+    from vsai.dashboard.results import publish_result
+
+    folder = tmp_path / "reports"
+    snap = PageSnapshot(url="http://127.0.0.1/example", status_code=200)
+    claim = "필수 항목의 확인 기록이 없습니다."
+    action = "담당자에게 원본 기록을 요청하세요."
+    finding = Finding(id="sample", asset_id="예시 페이지", cwe_id="미분류", evidence_ids=["ev"],
+                      status=FindingStatus.INCONCLUSIVE, remediation=action)
+    evidence = Evidence(id="ev", observation_id="sample", source_ref="sample", claim=claim,
+                        method="synthetic", provenance="synthetic", redacted_summary=claim)
+    data = dict(snapshots=[{"url": snap.url, "status_code": 200}],
+                findings=[{**finding.model_dump(mode="json"), "claim": claim}], role_comparisons=[],
+                ai_requested=True, analysis_count=0, report_counts=dict(
+                    page_attempts=2, page_failures=1, duplicates=0, comparison_failures=0,
+                    limit_reached=False, ai_selected=1, ai_failures=1, ai_refusals=0))
+    summary = describe_result(data)
+    report = MarkdownReporter(folder).generate([snap], [], [], acip_findings=[finding],
+                                               acip_evidences={"ev": evidence}, summary=summary)
+    publish_result(report, data, ai_requested=True, analysis_count=0)
+    text = report.read_text()
+    assert summary.markdown() in text and action in text and "생략" not in text
+    with dashboard(tmp_path) as client, sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1200, "height": 760})
+            page.route("**/*", lambda route: route.continue_() if
+                       route.request.url.startswith(str(client.base_url).rstrip("/") + "/") else route.abort())
+            page.goto(str(client.base_url))
+            for name, sentence in vars(summary).items():
+                field = "detail" if name == "findings" else name
+                expect(page.locator("#result-" + field)).to_have_text(sentence)
+            page.get_by_role("button", name="2. 판정과 근거").click()
+            for value in ("판단 보류", claim, action):
+                expect(page.locator("#tb-findings")).to_contain_text(value)
+            page.screenshot(path=tmp_path / "partial.png")
+            page.set_viewport_size({"width": 390, "height": 844})
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            expect(page.locator("#result-action")).to_be_visible()
+            page.screenshot(path=tmp_path / "partial-mobile.png", full_page=True)
+        finally:
             browser.close()

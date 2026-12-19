@@ -40,6 +40,22 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .result[data-level="warning"] { border-left-color:var(--warn); }
   .result h2 { font-size:17px; margin:0 0 6px; }
   .result p { font-size:14px; line-height:1.65; margin:0; }
+  .result dl { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:12px 28px; padding-top:12px; margin:12px 0 0; border-top:1px solid #334155; }
+  .result dl[hidden] { display:none; }
+  .result dt { color:var(--muted); font-size:12px; font-weight:600; }
+  .result dd { margin:3px 0 0; line-height:1.55; font-size:14px; }
+  #result-action { color:#bae6fd; }
+  @media (max-width:720px){
+    .result dl { grid-template-columns:1fr; }
+    .result { word-break:keep-all; }
+    main .grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px; }
+    #tab-findings thead { display:none; }
+    #tab-findings table, #tb-findings, #tb-findings tr { display:block; }
+    #tb-findings td { display:grid; grid-template-columns:78px minmax(0,1fr); gap:8px; word-break:keep-all; }
+    #tb-findings td::before { content:attr(data-label); color:var(--muted); }
+    #tb-findings td[colspan] { display:block; }
+    #tb-findings tr + tr { border-top:2px solid var(--accent); }
+  }
   #result-meta { display:block; margin-top:6px; color:var(--muted); font-size:12px; }
   .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:14px; margin-bottom:18px; }
   .card { min-width:0; overflow-wrap:anywhere; overflow-x:auto; background:var(--card); border:1px solid #334155; border-radius:10px; padding:14px; }
@@ -84,6 +100,12 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <h2 id="result-title">점검 기록을 확인하고 있습니다</h2>
     <p id="result-detail"></p>
     <span id="result-meta"></span>
+    <dl id="result-summary" hidden>
+      <div><dt>점검 범위</dt><dd id="result-scope"></dd></div>
+      <div><dt>판단의 한계</dt><dd id="result-limits"></dd></div>
+      <div><dt>AI 분석</dt><dd id="result-ai"></dd></div>
+      <div><dt>다음 조치</dt><dd id="result-action"></dd></div>
+    </dl>
   </section>
   <div class="grid">
     <div class="card"><div class="kpi-label">보고서에 기록된 경로</div><div class="kpi-val" id="k-urls">-</div></div>
@@ -120,22 +142,25 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div id="tab-findings" class="panel">
     <div class="card">
       <div class="filters">
-        <input id="f-cwe" placeholder="CWE 검색 (예: CWE-601, CWE-79)" oninput="renderFindings()" />
+        <input id="f-cwe" placeholder="분류 또는 대상 검색" aria-label="분류 또는 대상 검색" oninput="renderFindings()" />
         <select id="f-status" onchange="renderFindings()">
           <option value="">전체 상태</option>
-          <option value="CONFIRMED">CONFIRMED</option>
-          <option value="SUSPECTED">SUSPECTED</option>
+          <option value="CONFIRMED">확정 표시</option>
+          <option value="SUSPECTED">의심</option>
+          <option value="OBSERVED">관찰</option>
+          <option value="INCONCLUSIVE">판단 보류</option>
         </select>
         <select id="f-sev" onchange="renderFindings()">
           <option value="">전체 심각도</option>
-          <option value="CRITICAL">CRITICAL</option>
-          <option value="HIGH">HIGH</option>
-          <option value="MEDIUM">MEDIUM</option>
-          <option value="LOW">LOW</option>
+          <option value="CRITICAL">긴급</option>
+          <option value="HIGH">높음</option>
+          <option value="MEDIUM">보통</option>
+          <option value="LOW">낮음</option>
+          <option value="INFO">참고</option>
         </select>
       </div>
       <table>
-        <thead><tr><th>CWE</th><th>상태</th><th>심각도</th><th>대상 URL</th><th>근거 요약</th></tr></thead>
+        <thead><tr><th>분류</th><th>상태</th><th>심각도</th><th>대상</th><th>근거 요약</th><th>권장 조치</th></tr></thead>
         <tbody id="tb-findings"></tbody>
       </table>
     </div>
@@ -229,19 +254,17 @@ function showResult(scan) {
   let [title, detail] = messages[info.state] || ['', ''];
   if (ready) {
     title = info.state === 'current' ? '이번 점검 보고서가 저장됐습니다' : '이전에 저장된 보고서입니다';
-    const total = scan.findings.length;
-    const confirmed = scan.findings.filter(f => f.status === 'CONFIRMED').length;
-    const suspected = scan.findings.filter(f => f.status === 'SUSPECTED').length;
-    detail = total ? `보고서에 확정으로 기록된 항목 ${confirmed}건, 의심 ${suspected}건, 기타 ${total-confirmed-suspected}건입니다. 같은 문제가 여러 경로에 포함될 수 있습니다.`
-                   : '기록된 판정이 없습니다. 점검한 범위 밖의 안전 여부는 알 수 없습니다.';
   }
+  const summary = info.summary;
   document.getElementById('result').dataset.level = ready ? 'info' : 'warning';
   document.getElementById('result-title').textContent = title;
-  document.getElementById('result-detail').textContent = detail;
-  const ai = scan.ai_requested === false ? 'AI 분석 생략' :
-    scan.ai_requested === true ? `AI 분석 결과 ${scan.analysis_count}건` : 'AI 사용 여부 미기록';
+  document.getElementById('result-detail').textContent = summary?.findings || detail;
+  document.getElementById('result-summary').hidden = !summary;
+  for (const field of ['scope', 'limits', 'ai', 'action']) {
+    document.getElementById('result-' + field).textContent = summary?.[field] || '';
+  }
   document.getElementById('result-meta').textContent = info.saved_at ?
-    `결과 파일 수정 시각 ${new Date(info.saved_at).toLocaleString('ko-KR')} · ${ai}` : '';
+    `결과 파일 수정 시각 ${new Date(info.saved_at).toLocaleString('ko-KR')}` : '';
   for (const [id, field] of [['urls','snapshots'], ['findings','findings'], ['roles','role_comparisons']]) {
     document.getElementById('k-' + id).textContent = ready ? scan[field].length : '—';
   }
@@ -331,13 +354,30 @@ function renderFindings() {
   const st = document.getElementById('f-status').value;
   const sv = document.getElementById('f-sev').value;
   const rows = (LATEST.findings || []).filter(f =>
-    (!q || f.cwe_id.toLowerCase().includes(q) || f.asset_id.toLowerCase().includes(q)) &&
+    (!q || String(f.cwe_id || '').toLowerCase().includes(q) || String(f.asset_id || '').toLowerCase().includes(q)) &&
     (!st || f.status === st) &&
     (!sv || f.severity === sv)
   );
-  document.getElementById('tb-findings').innerHTML = rows.map(f =>
-    `<tr><td><b>${f.cwe_id}</b></td><td>${f.status}</td><td>${sevBadge(f.severity)}</td><td>${f.asset_id}</td><td>${f.claim}</td></tr>`
-  ).join('') || '<tr><td colspan="5">조건에 맞는 판정 결과가 없습니다.</td></tr>';
+  const labels = {CONFIRMED:'확정 표시', SUSPECTED:'의심', OBSERVED:'관찰', INCONCLUSIVE:'판단 보류',
+                  UNKNOWN:'미확인', FALSE_POSITIVE:'오경고', RESOLVED:'해결', REMEDIATED:'조치 완료'};
+  const table = document.getElementById('tb-findings');
+  const headers = table.closest('table').querySelectorAll('th');
+  const severity = {CRITICAL:'긴급', HIGH:'높음', MEDIUM:'보통', LOW:'낮음', INFO:'참고'};
+  table.replaceChildren();
+  for (const finding of rows) {
+    const row = table.insertRow();
+    for (const value of [finding.cwe_id, labels[finding.status] || '미확인', severity[finding.severity],
+                         finding.asset_id, finding.claim, finding.remediation]) {
+      const cell = row.insertCell();
+      cell.dataset.label = headers[cell.cellIndex].textContent;
+      cell.textContent = typeof value === 'string' && value.trim() ? value : '미기록';
+    }
+  }
+  if (!rows.length) {
+    const cell = table.insertRow().insertCell();
+    cell.colSpan = 6;
+    cell.textContent = '조건에 맞는 판정 결과가 없습니다.';
+  }
 }
 
 async function viewReport(name) {

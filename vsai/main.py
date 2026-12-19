@@ -20,6 +20,7 @@ from vsai.core.guardrail import Guardrail
 from vsai.core.ingestor import PageSnapshot, WebIngestor
 from vsai.core.llm_client import LLMRefusalError, OpenAIProvider, PageAnalysisResult
 from vsai.core.reporter import MarkdownReporter
+from vsai.core.report_summary import ReportCounts, describe_result
 from vsai.core.session import RoleComparisonResult, SessionManager
 from vsai.core.skill_loader import SkillLoader
 from vsai.core.skill_router import SkillRouter
@@ -95,6 +96,8 @@ async def run(
     acip_findings: list[Finding] = []
     analyses: list[PageAnalysisResult] = []
     seen_jwts: set[str] = set()
+    page_attempts = page_failures = duplicates = comparison_failures = 0
+    ai_selected = ai_failures = ai_refusals = 0
 
     # roles.json에 포함된 JWT 토큰 사전 비파괴 분석 (alg:none, exp 누락, 민감 클레임 점검)
     for role in session_mgr.roles:
@@ -150,6 +153,7 @@ async def run(
                 f"(arm={node.arm}, mode=deterministic, prio={prio:+.1f}, depth={node.depth})"
             )
 
+            page_attempts += 1
             try:
                 use_pw = use_browser and (node.depth == 0 or "#/" in node.url)
                 snap = (
@@ -162,6 +166,7 @@ async def run(
                     )
                 )
             except Exception as exc:
+                page_failures += 1
                 msg = f"수집 실패({type(exc).__name__}: {exc}) — 다음 노드로 이동"
                 print(f"  └─ [경고] {msg}")
                 guardrail.record_audit("FETCH_ERROR", node.url, error=str(exc))
@@ -178,6 +183,7 @@ async def run(
 
             norm_final = explorer.normalize_url(snap.url)
             if norm_final in seen_final_urls:
+                duplicates += 1
                 msg = f"중복 리다이렉트 목적지({snap.url}) — 중복 분석 생략"
                 print(f"  └─ [중복] {msg}")
                 explorer.record_outcome(node.url, reward=-1.0, reflection=msg)
@@ -199,6 +205,7 @@ async def run(
                     if len(comp.results) > 1:
                         role_bonus = 1
                 except Exception as exc:
+                    comparison_failures += 1
                     guardrail.record_audit("ROLE_COMPARE_ERROR", snap.url, error=str(exc))
 
                 content_type = str(snap.headers.get("content-type", "")).lower()
@@ -259,12 +266,14 @@ async def run(
         print("\n=== [2단계] --skip-llm 옵션으로 LLM 심층 분석을 생략합니다. ===")
     else:
         targets = valid_snaps[:analyze_top]
+        ai_selected = len(targets)
         print(
             f"\n=== [2단계] 상위 {len(targets)}개 핵심 경로 병렬 LLM 심층 분석 (시맨틱 라우터 연동) ==="
         )
         sem = asyncio.Semaphore(3)
 
         async def _analyze_one(idx: int, snap: PageSnapshot) -> PageAnalysisResult | None:
+            nonlocal ai_failures, ai_refusals
             routed = skill_router.retrieve_for_snapshot(snap, top_k=2)
             print(
                 f"[심층 분석 {idx}/{len(targets)}] {snap.url} "
@@ -277,10 +286,12 @@ async def run(
                         snap, relevant_skills=[r.skill for r in routed]
                     )
                 except LLMRefusalError as exc:
+                    ai_refusals += 1
                     print(f"  └─ [정책 거부] {exc}")
                     guardrail.record_audit("LLM_REFUSED", snap.url, error=str(exc))
                     return None
                 except Exception as exc:
+                    ai_failures += 1
                     print(f"  └─ [경고] LLM 분석 실패({type(exc).__name__}: {exc})")
                     guardrail.record_audit("LLM_ERROR", snap.url, error=str(exc))
                     return None
@@ -307,19 +318,17 @@ async def run(
                 f"신규 이슈 {len(asm_diff['new_findings'])}건 / 해결됨 {len(asm_diff['resolved_findings'])}건"
             )
 
-    report_path = reporter.generate(
-        snapshots=snapshots,
-        analyses=analyses,
-        skills=skills,
-        role_comparisons=role_comparisons,
-        discovery_scores=discovery_scores,
-        acip_findings=acip_findings,
-        acip_evidences=evidence_engine.evidences,
-        asm_diff=asm_diff,
-    )
-
     # Burp 스타일 로컬 웹 대시보드 연동을 위한 구조화 스캔 JSON 아티팩트 저장
+    counts = ReportCounts(
+        page_attempts=None if har else page_attempts, page_failures=page_failures,
+        duplicates=duplicates, comparison_failures=comparison_failures,
+        limit_reached=not har and page_attempts > 0 and page_attempts == crawl_limit,
+        ai_selected=ai_selected, ai_failures=ai_failures, ai_refusals=ai_refusals,
+    )
     scan_artifact = {
+        "report_counts": counts.model_dump(),
+        "ai_requested": not skip_llm,
+        "analysis_count": len(analyses),
         "target": url or har or "",
         "snapshots": [
             {
@@ -354,9 +363,21 @@ async def run(
         "role_comparisons": [c.model_dump() for c in role_comparisons],
         "asm_diff": asm_diff,
     }
+    report_path = reporter.generate(
+        snapshots=snapshots,
+        analyses=analyses,
+        skills=skills,
+        role_comparisons=role_comparisons,
+        discovery_scores=discovery_scores,
+        acip_findings=acip_findings,
+        acip_evidences=evidence_engine.evidences,
+        asm_diff=asm_diff,
+        summary=describe_result(scan_artifact),
+    )
+
     publish_result(report_path, scan_artifact, ai_requested=not skip_llm, analysis_count=len(analyses))
     print(
-        f"\n[VSAI] 전수 수집 {len(snapshots)}건 / ACIP 판정 {len(acip_findings)}건 / "
+        f"\n[VSAI] 페이지 기록 {len(snapshots)}건 / ACIP 판정 {len(acip_findings)}건 / "
         f"심층 분석 {len(analyses)}건 완료"
     )
     print(f"[VSAI] 컨설팅 리포트 생성 완료: {report_path}")
