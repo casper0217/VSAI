@@ -312,3 +312,50 @@ def test_saved_rows_are_rechecked_even_if_artifact_and_source_hashes_are_replace
     status.write_text(json.dumps(saved))
     with pytest.raises(ReportEvidenceError):
         load_report(folder)
+
+
+@pytest.mark.parametrize("browser", [False, True])
+def test_every_single_audit_swap_replacement_and_omission(browser):
+    from itertools import combinations, permutations
+    from vsai.web.vm_report import _problem
+
+    data = trace(browser)
+    rows = [step["audit_events"] for step in data["workflow"]]
+    locations = [(n, i) for n, events in enumerate(rows) for i in range(len(events))]
+    assert len(locations) == (26 if browser else 8)
+    for (a, i), (b, j) in combinations(locations, 2):
+        left, right = rows[a][i], rows[b][j]
+        left[0], right[0] = right[0], left[0]
+        assert _problem(data, browser)["held"] == "audit_mismatch"
+        left[0], right[0] = right[0], left[0]
+    for (a, i), (b, j) in permutations(locations, 2):
+        original = rows[a][i]
+        rows[a][i] = rows[b][j]
+        assert _problem(data, browser)["held"] == "audit_mismatch"
+        rows[a][i] = original
+    for a, i in locations:
+        original = rows[a].pop(i)
+        assert _problem(data, browser)["held"] == "audit_missing"
+        rows[a].insert(i, original)
+    assert _problem(data, browser) is None
+
+
+def test_all_concurrent_completion_orders_and_independent_digest(tmp_path):
+    from itertools import product
+    from vsai.web.vm_report import _problem
+
+    for bits in product((False, True), repeat=8):
+        data = trace()
+        for reverse, (n, i) in zip(bits, product((1, 3), (2, 5, 8, 11)), strict=True):
+            if reverse:
+                rows = data["workflow"][n]["audit_events"]
+                rows[i], rows[i+1] = rows[i+1], rows[i]
+        assert _problem(data, True) is None
+
+    # A mutually consistent rewrite cannot be distinguished by agreement alone.
+    original = json.dumps(data, sort_keys=True).encode()
+    for field in ("audit_events", "responses"):
+        pair = data["workflow"][1][field]
+        pair[2][0], pair[3][0] = pair[3][0], pair[2][0]
+    assert review(tmp_path, data)[1]["state"] == "consistent"
+    assert review(tmp_path, data, expected=sha256(original).hexdigest())[1]["reason"] == "digest"
