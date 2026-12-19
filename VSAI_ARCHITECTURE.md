@@ -6,6 +6,12 @@
 
 ---
 
+## 2026-12-19 · 로컬 브라우저 관측 범위
+
+[수집기](vsai/web/collectors.py)는 콘솔·페이지 리스너 등록 실패와 수집 한도로 생략한 화면 수를 기록한다. [관측 범위](vsai/web/browser_coverage.py)는 폼 식별자가 남은 시점과 저장소별로 비어 있음·항목 있음·접근 불가·미기록인 시점 수를 계산한다. [검산](vsai/web/report_evidence.py)은 이 집계와 저장된 화면별 항목 수, 새 보고서의 관측 범위 문단을 대조한다. 업무 판정과 관측 완전성을 구분한다. 이전 형식에서 측정하지 않은 수치를 추정하지 않는다.
+
+[스택 목록](vsai/arena/environments/stack_contracts.py)에서 B·C는 `DEFINITION_ONLY`다. [Stack A 실행기](vsai/arena/environments/stack_a/common_runtime.py)는 임시 디렉터리를 만들기 전에 프런트엔드·백엔드·DB 조합과 스택 ID를 모두 확인한다. D의 평가 전용 제한은 유지한다.
+
 ## 2026-12-19 · 두 실행 경로의 경계
 
 - **Arena**　[VM 검사](vsai/arena/environments/vm_check.py)는 별도 실행하는 선택 도구다. 네트워크 카드와 공유 폴더 없이 Linux를 부팅해 메모리와 임시 디스크의 시험 값을 복원한다. [실행 조건과 한계](docs/arena-vm.md)에 따른다. `--review`로 실행하면 VM 안에서 [제품 저장본 조회](vsai/dashboard/results.py)를 실행하고 [호스트](vsai/arena/environments/vm_review.py)가 합성 입력과 출력의 일치 여부를 대조한다. `--stack-a`는 [게스트](vsai/arena/environments/vm_stack_guest.py)에서 기존 FastAPI와 SQLite를 함께 실행한다. [호스트](vsai/arena/environments/vm_stack.py)가 종료 후 디스크의 다섯 시점에서 저장값과 감사를 대조한다. `--browser`는 같은 VM 안에서 [Playwright와 Chromium](vsai/arena/environments/vm_browser_guest.cjs)으로 기존 React 화면을 조작한다. [호스트 검증](vsai/arena/environments/vm_browser.py)은 화면 표시와 API 응답, 감사 기록을 대조한다.
