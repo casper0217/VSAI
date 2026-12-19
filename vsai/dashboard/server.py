@@ -2,16 +2,19 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 import subprocess
 import sys
 import threading
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from vsai.acip.purple_team import HITLReviewStore, build_purple_team_brief
+from vsai.dashboard.results import read_result
 
 
 ALLOWED_SCAN_HOSTS = {"localhost", "127.0.0.1"}
@@ -22,22 +25,27 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>VSAI / ACIP v3.4 — Security &amp; Purple Team Workbench</title>
+<title>VSAI / ACIP · 로컬 점검 결과</title>
 <style>
   :root { --bg:#0f172a; --card:#1e293b; --text:#e2e8f0; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; }
   body { margin:0; font-family:system-ui,-apple-system,sans-serif; background:var(--bg); color:var(--text); }
   header { padding:14px 24px; border-bottom:1px solid #334155; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; }
   h1 { margin:0; font-size:18px; color:var(--accent); }
   .scan-bar { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
-  input, select { background:#0b1220; color:#e2e8f0; border:1px solid #334155; padding:6px 10px; border-radius:6px; font-size:13px; }
+  input, select { box-sizing:border-box; max-width:100%; background:#0b1220; color:#e2e8f0; border:1px solid #334155; padding:6px 10px; border-radius:6px; font-size:13px; }
   button { background:var(--accent); color:#0f172a; border:none; padding:6px 12px; border-radius:6px; font-weight:700; cursor:pointer; font-size:13px; }
   button.sec { background:#334155; color:#e2e8f0; }
   main { padding:20px 24px; max-width:1360px; margin:0 auto; }
+  .result { margin-bottom:18px; border-left:4px solid var(--accent); }
+  .result[data-level="warning"] { border-left-color:var(--warn); }
+  .result h2 { font-size:17px; margin:0 0 6px; }
+  .result p { font-size:14px; line-height:1.65; margin:0; }
+  #result-meta { display:block; margin-top:6px; color:var(--muted); font-size:12px; }
   .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:14px; margin-bottom:18px; }
-  .card { background:var(--card); border:1px solid #334155; border-radius:10px; padding:14px; }
+  .card { min-width:0; overflow-wrap:anywhere; overflow-x:auto; background:var(--card); border:1px solid #334155; border-radius:10px; padding:14px; }
   .kpi-label { font-size:11px; color:var(--muted); text-transform:uppercase; }
   .kpi-val { font-size:24px; font-weight:700; margin-top:4px; color:#fff; }
-  .tabs { display:flex; gap:8px; margin-bottom:14px; border-bottom:1px solid #334155; padding-bottom:8px; }
+  .tabs { display:flex; flex-wrap:wrap; gap:8px; margin-bottom:14px; border-bottom:1px solid #334155; padding-bottom:8px; }
   .tab { background:transparent; color:var(--muted); border:1px solid transparent; padding:6px 14px; border-radius:6px; cursor:pointer; }
   .tab.active { background:#0ea5e922; color:var(--accent); border-color:#38bdf855; }
   .panel { display:none; }
@@ -55,50 +63,55 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   @media (max-width:960px){ .split { grid-template-columns:1fr; } }
   pre { background:#0b1220; padding:12px; border-radius:8px; overflow:auto; max-height:460px; font-size:12px; white-space:pre-wrap; margin:0; }
   .filters { display:flex; gap:8px; margin-bottom:12px; flex-wrap:wrap; }
-  .report-link { color:var(--accent); cursor:pointer; text-decoration:underline; display:block; margin:5px 0; font-size:13px; }
+  .report-link { max-width:100%; overflow-wrap:anywhere; color:var(--accent); cursor:pointer; text-decoration:underline; display:block; margin:5px 0; font-size:13px; }
 </style>
 </head>
 <body>
 <header>
-  <h1>VSAI / ACIP v3.4 — Security &amp; Purple Team Workbench</h1>
-  <div class="scan-bar">
-    <input id="scan-url" value="http://127.0.0.1:3000" size="26" placeholder="http://127.0.0.1:3000" />
-    <input id="scan-limit" type="number" value="15" min="1" max="50" style="width:62px" title="crawl-limit" />
-    <label style="font-size:12px;color:#94a3b8"><input id="scan-browser" type="checkbox" checked /> SPA</label>
-    <label style="font-size:12px;color:#94a3b8"><input id="scan-skipllm" type="checkbox" checked /> 무료(Skip LLM)</label>
+  <h1>VSAI / ACIP · 로컬 점검 결과</h1>
+  <div class="scan-bar" aria-label="로컬 점검 설정">
+    <input aria-label="로컬 주소" id="scan-url" value="http://127.0.0.1:3000" size="26" placeholder="http://127.0.0.1:3000" />
+    <input id="scan-limit" type="number" value="15" min="1" max="50" style="width:62px" title="최대 페이지 수" aria-label="최대 페이지 수" />
+    <label style="font-size:12px;color:#94a3b8"><input id="scan-browser" type="checkbox" checked /> 브라우저 사용</label>
+    <label style="font-size:12px;color:#94a3b8"><input id="scan-skipllm" type="checkbox" checked /> AI 분석 생략 (해제 시 외부 전송·과금 가능)</label>
     <button onclick="startScan()">스캔 시작</button>
     <button class="sec" onclick="loadAll()">새로고침</button>
     <span id="scan-status" style="font-size:12px;color:#38bdf8"></span>
   </div>
 </header>
 <main>
+  <section class="card result" id="result" role="status" aria-live="polite">
+    <h2 id="result-title">점검 기록을 확인하고 있습니다</h2>
+    <p id="result-detail"></p>
+    <span id="result-meta"></span>
+  </section>
   <div class="grid">
-    <div class="card"><div class="kpi-label">최근 수집 경로</div><div class="kpi-val" id="k-urls">-</div></div>
-    <div class="card"><div class="kpi-label">ACIP 판정 (Findings)</div><div class="kpi-val" id="k-findings">-</div></div>
-    <div class="card"><div class="kpi-label">권한 비교 (Multi-Role)</div><div class="kpi-val" id="k-roles">-</div></div>
-    <div class="card"><div class="kpi-label">RL 탐색 누적 (SQLite)</div><div class="kpi-val" id="k-explore">-</div></div>
-    <div class="card"><div class="kpi-label">감사 로그 (Audit)</div><div class="kpi-val" id="k-audit">-</div></div>
+    <div class="card"><div class="kpi-label">보고서에 기록된 경로</div><div class="kpi-val" id="k-urls">-</div></div>
+    <div class="card"><div class="kpi-label">전체 판정 기록</div><div class="kpi-val" id="k-findings">-</div></div>
+    <div class="card"><div class="kpi-label">권한별 비교 기록</div><div class="kpi-val" id="k-roles">-</div></div>
+    <div class="card"><div class="kpi-label">누적 탐색 기록</div><div class="kpi-val" id="k-explore">-</div></div>
+    <div class="card"><div class="kpi-label">누적 감사 기록</div><div class="kpi-val" id="k-audit">-</div></div>
   </div>
 
   <div class="tabs">
-    <button class="tab active" onclick="switchTab('sitemap', this)">1. 사이트맵 &amp; HTTP 헤더 뷰어</button>
-    <button class="tab" onclick="switchTab('findings', this)">2. CWE 판정 필터</button>
-    <button class="tab" onclick="switchTab('roles', this)">3. 다중 권한 Diff 비교표</button>
-    <button class="tab" onclick="switchTab('reports', this)">4. 리포트 &amp; RL 이력</button>
-    <button class="tab" onclick="switchTab('purple', this)">5. Red Team HITL &amp; Purple Team (ATT&amp;CK)</button>
+    <button class="tab active" onclick="switchTab('sitemap', this)">1. 페이지 기록</button>
+    <button class="tab" onclick="switchTab('findings', this)">2. 판정과 근거</button>
+    <button class="tab" onclick="switchTab('roles', this)">3. 권한별 비교</button>
+    <button class="tab" onclick="switchTab('reports', this)">4. 리포트 이력</button>
+    <button class="tab" onclick="switchTab('purple', this)">5. 검토와 대응</button>
   </div>
 
   <div id="tab-sitemap" class="panel active">
     <div class="split">
       <div class="card">
-        <h3 style="margin-top:0">수집된 엔드포인트 (클릭하여 헤더 확인)</h3>
+        <h3 style="margin-top:0">기록된 페이지</h3>
         <table>
           <thead><tr><th>URL</th><th>HTTP</th><th>누락헤더</th><th>폼</th><th>점수</th></tr></thead>
           <tbody id="tb-sitemap"></tbody>
         </table>
       </div>
       <div class="card">
-        <h3 style="margin-top:0">HTTP 응답 헤더 / 상세 뷰어</h3>
+        <h3 style="margin-top:0">응답 상세 정보</h3>
         <pre id="header-viewer">왼쪽 표에서 엔드포인트를 클릭하면 응답 헤더와 누락 보안 헤더가 표시됩니다.</pre>
       </div>
     </div>
@@ -141,14 +154,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   <div id="tab-reports" class="panel">
     <div class="split">
       <div class="card">
-        <h3 style="margin-top:0">최근 RL 탐색 이력 (state_graph.db)</h3>
+        <h3 style="margin-top:0">최근 탐색 이력</h3>
         <table>
           <thead><tr><th>URL</th><th>Depth</th><th>Reward</th><th>Reflection</th></tr></thead>
           <tbody id="tb-explore"></tbody>
         </table>
       </div>
       <div class="card">
-        <h3 style="margin-top:0">Markdown 리포트 뷰어</h3>
+        <h3 style="margin-top:0">저장된 보고서 이력</h3>
         <div id="report-list"></div>
         <pre id="report-view">리포트를 클릭하면 내용이 표시됩니다.</pre>
       </div>
@@ -197,36 +210,90 @@ function sevBadge(s) {
   return `<span class="badge b-low">${s}</span>`;
 }
 
+let refreshTimer;
+let revision = 0;
+
+function showResult(scan) {
+  const info = scan.result_info;
+  const ready = ['current', 'saved'].includes(info.state);
+  const messages = {
+    empty: ['아직 저장된 결과가 없습니다', '점검이 끝나면 결과가 여기에 표시됩니다. 별도 파일을 준비할 필요가 없습니다.'],
+    running: ['점검 중입니다', '이번 결과가 준비될 때까지 이전 판정은 표시하지 않습니다.'],
+    timeout: ['제한 시간 안에 점검이 끝나지 않았습니다', '이번 결과는 확인할 수 없습니다. 이전 보고서는 이력에서 확인하세요.'],
+    failed: ['점검을 완료하지 못했습니다', '이번 판정은 보류합니다. 이전 보고서는 이력에서 확인하세요.'],
+    unverified: ['이번 실행과 일치하는 보고서를 확인하지 못했습니다', '파일이 없거나 변경됐을 수 있어 판정을 표시하지 않습니다.'],
+    invalid: ['저장된 결과를 읽을 수 없습니다', '파일 형식이나 내용을 확인해야 합니다. 판정은 보류합니다.'],
+    unavailable: ['결과를 불러오지 못했습니다', '대시보드 연결을 확인하고 새로고침하세요.'],
+    no_data: ['판단할 페이지가 없습니다', '사용할 수 있는 페이지 기록이 없어 안전 여부를 판단할 수 없습니다.'],
+  };
+  let [title, detail] = messages[info.state] || ['', ''];
+  if (ready) {
+    title = info.state === 'current' ? '이번 점검 보고서가 저장됐습니다' : '이전에 저장된 보고서입니다';
+    const total = scan.findings.length;
+    const confirmed = scan.findings.filter(f => f.status === 'CONFIRMED').length;
+    const suspected = scan.findings.filter(f => f.status === 'SUSPECTED').length;
+    detail = total ? `보고서에 확정으로 기록된 항목 ${confirmed}건, 의심 ${suspected}건, 기타 ${total-confirmed-suspected}건입니다. 같은 문제가 여러 경로에 포함될 수 있습니다.`
+                   : '기록된 판정이 없습니다. 점검한 범위 밖의 안전 여부는 알 수 없습니다.';
+  }
+  document.getElementById('result').dataset.level = ready ? 'info' : 'warning';
+  document.getElementById('result-title').textContent = title;
+  document.getElementById('result-detail').textContent = detail;
+  const ai = scan.ai_requested === false ? 'AI 분석 생략' :
+    scan.ai_requested === true ? `AI 분석 결과 ${scan.analysis_count}건` : 'AI 사용 여부 미기록';
+  document.getElementById('result-meta').textContent = info.saved_at ?
+    `결과 파일 수정 시각 ${new Date(info.saved_at).toLocaleString('ko-KR')} · ${ai}` : '';
+  for (const [id, field] of [['urls','snapshots'], ['findings','findings'], ['roles','role_comparisons']]) {
+    document.getElementById('k-' + id).textContent = ready ? scan[field].length : '—';
+  }
+  return ready;
+}
+
 async function loadAll() {
-  const [ov, scan, purple] = await Promise.all([
-    fetch('/api/overview').then(r => r.json()),
-    fetch('/api/latest-scan').then(r => r.json()),
-    fetch('/api/purple-team').then(r => r.json()),
-  ]);
-  LATEST = scan;
-  renderPurple(purple);
+  const current = ++revision;
+  clearTimeout(refreshTimer);
+  let ov, result;
+  try {
+    [ov, result] = await Promise.all(['/api/overview', '/api/dashboard-result'].map(async url => {
+      const response = await fetch(url, {cache: 'no-store'});
+      if (!response.ok) throw new Error();
+      return response.json();
+    }));
+  } catch {
+    ov = {counts: {exploration_rows:'—', audit_events:'—'}, recent_exploration:[], reports:[]};
+    result = {scan: {result_info: {state:'unavailable'}}};
+  }
+  if (current !== revision) return;
+  const scan = result.scan;
+  const ready = showResult(scan);
+  LATEST = ready ? scan : {snapshots:[], findings:[], role_comparisons:[]};
+  if (ready) renderPurple(result.brief);
+  else {
+    document.getElementById('purple-summary').textContent = '표시할 점검 결과가 없습니다.';
+    document.getElementById('tb-roadmap').replaceChildren();
+    document.getElementById('tb-hitl').replaceChildren();
+  }
+  document.getElementById('header-viewer').textContent = '목록에서 항목을 선택하면 응답 헤더가 표시됩니다.';
+  document.getElementById('report-view').textContent = '저장된 보고서를 선택하세요.';
   document.getElementById('k-explore').textContent = ov.counts.exploration_rows;
   document.getElementById('k-audit').textContent = ov.counts.audit_events;
-  document.getElementById('k-urls').textContent = (scan.snapshots || []).length;
-  document.getElementById('k-findings').textContent = (scan.findings || []).length;
-  document.getElementById('k-roles').textContent = (scan.role_comparisons || []).length;
-  document.getElementById('scan-status').textContent = ov.scan_running ? '스캔 진행 중...' : '';
+  document.getElementById('scan-status').textContent = '';
+  if (scan.result_info.state === 'running') refreshTimer = setTimeout(loadAll, 1200);
 
   const sm = document.getElementById('tb-sitemap');
-  sm.innerHTML = (scan.snapshots || []).map((s, i) =>
+  sm.innerHTML = LATEST.snapshots.map((s, i) =>
     `<tr class="clickable" onclick="showHeaders(${i})">
       <td>${s.url}${s.is_soft_404 ? ' <span class="badge b-low">Soft404</span>' : ''}</td>
       <td>${s.status_code}</td>
       <td>${(s.missing_security_headers || []).length}</td>
       <td>${s.forms_count || 0}</td>
-      <td>${s.score}</td>
+      <td>${s.score ?? "—"}</td>
     </tr>`
-  ).join('') || '<tr><td colspan="5">최근 스캔 데이터가 없습니다. 상단에서 스캔을 실행하세요.</td></tr>';
+  ).join('') || '<tr><td colspan="5">표시할 페이지 기록이 없습니다.</td></tr>';
 
   renderFindings();
 
   const rc = document.getElementById('tb-roles');
-  rc.innerHTML = (scan.role_comparisons || []).map(c => {
+  rc.innerHTML = LATEST.role_comparisons.map(c => {
     const details = Object.entries(c.results || {}).map(([k, v]) =>
       `<b>${k}</b>: HTTP ${v.status_code} (${v.content_length}B)`
     ).join('<br/>');
@@ -238,9 +305,13 @@ async function loadAll() {
     `<tr><td>${r.url}</td><td>${r.depth}</td><td><span class="badge b-low">${r.reward}</span></td><td>${r.reflection}</td></tr>`
   ).join('');
 
-  document.getElementById('report-list').innerHTML = ov.reports.map(name =>
-    `<a class="report-link" onclick="viewReport('${name}')">${name}</a>`
-  ).join('');
+  document.getElementById('report-list').replaceChildren(...ov.reports.map(name => {
+    const link = document.createElement('button');
+    link.className = 'report-link sec';
+    link.textContent = name;
+    link.onclick = () => viewReport(name);
+    return link;
+  }));
 }
 
 function showHeaders(idx) {
@@ -270,8 +341,10 @@ function renderFindings() {
 }
 
 async function viewReport(name) {
+  const current = revision;
   const res = await fetch('/api/report?name=' + encodeURIComponent(name));
   const data = await res.json();
+  if (current !== revision) return;
   document.getElementById('report-view').textContent = data.content || data.error || '';
 }
 
@@ -333,7 +406,7 @@ async function startScan() {
   });
   const data = await res.json();
   document.getElementById('scan-status').textContent = data.message || data.error || '';
-  if (res.ok) setTimeout(loadAll, 3000);
+  if (res.ok) await loadAll();
 }
 
 loadAll();
@@ -393,7 +466,7 @@ def create_dashboard_server(
 ) -> ThreadingHTTPServer:
     reports_dir = (base_dir / "reports").resolve()
     hitl_store = HITLReviewStore(base_dir / "logs" / "hitl_reviews.json")
-    scan_state = {"running": False}
+    scan_state = {"phase": "idle", "run_id": None}
     scan_lock = threading.Lock()
 
     class _Handler(BaseHTTPRequestHandler):
@@ -404,6 +477,7 @@ def create_dashboard_server(
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             self.end_headers()
             self.wfile.write(body)
@@ -421,26 +495,19 @@ def create_dashboard_server(
                 return
 
             if parsed.path == "/api/overview":
-                self._send_json(200, collect_dashboard_overview(base_dir, scan_state["running"]))
+                self._send_json(200, collect_dashboard_overview(base_dir, scan_state["phase"] == "running"))
                 return
 
-            if parsed.path == "/api/latest-scan":
-                latest_file = reports_dir / "latest_scan.json"
-                if not latest_file.exists():
-                    self._send_json(200, {"snapshots": [], "findings": [], "role_comparisons": []})
+            if parsed.path in {"/api/latest-scan", "/api/purple-team", "/api/dashboard-result"}:
+                with scan_lock:
+                    state = scan_state.copy()
+                scan_data = read_result(reports_dir, **state)
+                if parsed.path == "/api/latest-scan":
+                    self._send_json(200, scan_data)
                     return
-                self._send_json(200, json.loads(latest_file.read_text(encoding="utf-8")))
-                return
-
-            if parsed.path == "/api/purple-team":
-                latest_file = reports_dir / "latest_scan.json"
-                scan_data = (
-                    json.loads(latest_file.read_text(encoding="utf-8"))
-                    if latest_file.exists()
-                    else {"snapshots": [], "findings": [], "role_comparisons": []}
-                )
                 brief = build_purple_team_brief(scan_data, hitl_reviews=hitl_store.load_all())
-                self._send_json(200, brief)
+                self._send_json(200, brief if parsed.path == "/api/purple-team"
+                                else {"scan": scan_data, "brief": brief})
                 return
 
             if parsed.path == "/api/report":
@@ -503,10 +570,11 @@ def create_dashboard_server(
             skip_llm = bool(req.get("skip_llm", True))
 
             with scan_lock:
-                if scan_state["running"]:
+                if scan_state["phase"] == "running":
                     self._send_json(409, {"error": "이미 스캔이 진행 중입니다."})
                     return
-                scan_state["running"] = True
+                run_id = uuid.uuid4().hex
+                scan_state.update(phase="running", run_id=run_id)
 
             cmd = [
                 sys.executable,
@@ -526,14 +594,22 @@ def create_dashboard_server(
                 cmd.append("--skip-llm")
 
             def _worker() -> None:
+                phase = "failed"
                 try:
-                    subprocess.run(cmd, cwd=str(base_dir), check=False, shell=False, timeout=180)
+                    result = subprocess.run(cmd, cwd=str(base_dir), check=False, shell=False, timeout=180,
+                                            env={**os.environ, "VSAI_DASHBOARD_RUN_ID": run_id})
+                    if result.returncode == 0:
+                        phase = "finished"
+                except subprocess.TimeoutExpired:
+                    phase = "timeout"
+                except OSError:
+                    phase = "failed"
                 finally:
                     with scan_lock:
-                        scan_state["running"] = False
+                        scan_state["phase"] = phase
 
             threading.Thread(target=_worker, daemon=True).start()
-            self._send_json(202, {"message": f"로컬 스캔 시작됨: {target_url} (잠시 후 새로고침하세요)"})
+            self._send_json(202, {"message": "점검을 시작했습니다. 결과가 준비되면 자동으로 표시합니다."})
 
     return ThreadingHTTPServer((host, port), _Handler)
 

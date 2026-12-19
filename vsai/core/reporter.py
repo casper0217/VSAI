@@ -29,7 +29,7 @@ class MarkdownReporter:
         asm_diff: dict | None = None,
     ) -> Path:
         now = datetime.now(timezone.utc)
-        filename = f"vsai_report_{now.strftime('%Y%m%d_%H%M%S')}.md"
+        filename = f"vsai_report_{now.strftime('%Y%m%d_%H%M%S_%f')}.md"
         report_path = self.output_dir / filename
         scores = discovery_scores or {}
         findings = acip_findings or []
@@ -202,5 +202,6 @@ class MarkdownReporter:
                 ]
             )
 
-        report_path.write_text("\n".join(lines), encoding="utf-8")
+        with report_path.open("x", encoding="utf-8") as stream:
+            stream.write("\n".join(lines))
         return report_path

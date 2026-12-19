@@ -23,6 +23,7 @@ from vsai.core.reporter import MarkdownReporter
 from vsai.core.session import RoleComparisonResult, SessionManager
 from vsai.core.skill_loader import SkillLoader
 from vsai.core.skill_router import SkillRouter
+from vsai.dashboard.results import publish_result
 
 
 async def run(
@@ -318,10 +319,7 @@ async def run(
     )
 
     # Burp 스타일 로컬 웹 대시보드 연동을 위한 구조화 스캔 JSON 아티팩트 저장
-    from pathlib import Path
-
     scan_artifact = {
-        "report_name": report_path.name,
         "target": url or har or "",
         "snapshots": [
             {
@@ -356,9 +354,7 @@ async def run(
         "role_comparisons": [c.model_dump() for c in role_comparisons],
         "asm_diff": asm_diff,
     }
-    latest_json = Path("reports") / "latest_scan.json"
-    latest_json.parent.mkdir(parents=True, exist_ok=True)
-    latest_json.write_text(json.dumps(scan_artifact, ensure_ascii=False, indent=2), encoding="utf-8")
+    publish_result(report_path, scan_artifact, ai_requested=not skip_llm, analysis_count=len(analyses))
     print(
         f"\n[VSAI] 전수 수집 {len(snapshots)}건 / ACIP 판정 {len(acip_findings)}건 / "
         f"심층 분석 {len(analyses)}건 완료"
