@@ -287,6 +287,10 @@ def check_vm(kernel: Path, expected_sha256: str, *, review: bool = False, stack_
             result["audit_schema"] = AUDIT_SCHEMA
             if browser:
                 from .vm_browser import verify_build
+                from vsai.web.page_counts import SCHEMA
+                if any("pages" not in row for row in result["workflow"] if row["phase"] in ("change", "repeat")):
+                    raise ValueError("Missing page measurements")
+                result["page_schema"] = SCHEMA
                 result["frontend_sha256"] = verify_build(root / "guest", result["workflow"])
         else:
             subprocess.run(["qemu-img", "dd", "-f", "qcow2", "if=state.qcow2", "of=sector",

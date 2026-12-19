@@ -10,6 +10,9 @@ import re
 
 from vsai.arena.environments.vm_browser import DisplayMismatch
 from vsai.arena.environments.vm_stack import AUDIT_SCHEMA, WorkflowMismatch, check_response, check_saved_audit
+from vsai.web.browser_coverage import describe_pages, page_summary
+from vsai.web.observation_model import BrowserPageCounts
+from vsai.web.page_counts import SCHEMA as PAGE_SCHEMA
 from vsai.web.report_run import (
     DEFAULT_RUNS_ROOT, VM_REPORT, _parse, publish_artifacts, record_run, utc_now,
 )
@@ -65,6 +68,11 @@ def _problem(data: dict, browser: bool) -> dict | None:
         if data["audit_schema"] != AUDIT_SCHEMA:
             return {"held": "invalid"}
         required.add("audit_schema")
+    pages = "page_schema" in data
+    if pages:
+        if not browser or not detailed or data["page_schema"] != PAGE_SCHEMA:
+            return {"held": "invalid"}
+        required.add("page_schema")
     elapsed = data["elapsed_seconds"]
     if (data.keys() != required or type(elapsed) not in (float, int) or not 0 < elapsed < math.inf
             or not isinstance(data["qemu"], str) or not re.fullmatch(r"[0-9]{1,4}(?:\.[0-9]{1,4}){2}", data["qemu"])
@@ -94,6 +102,10 @@ def _problem(data: dict, browser: bool) -> dict | None:
         if detailed and "audit_events" not in row:
             return {"held": "audit_missing", "step": index}
         fields = _STEP | ({"ui", "version"} if ui else set()) | ({"audit_events"} if detailed else set())
+        if pages and ui:
+            if "pages" not in row:
+                return {"held": "screen", "step": index}
+            fields.add("pages")
         if row.keys() != fields:
             return {"held": "invalid", "step": index}
         count = (13 if browser else 4) if changed else 0
@@ -110,6 +122,8 @@ def _problem(data: dict, browser: bool) -> dict | None:
                 return {"held": "display", "step": index}
         # The guest wire format has fixed key order. Saved JSON object order is immaterial.
         keys = ("item", "responses", "sha256") + (("ui", "version") if ui else ())
+        if pages and ui:
+            keys += ("pages",)
         packet = json.dumps({k: row[k] for k in keys}, separators=(",", ":"), allow_nan=False)
         try:
             previous.append(check_response(b"STACK " + packet.encode(), row["phase"], previous, browser=browser))
@@ -181,6 +195,10 @@ def _result(manifest: dict, evidence: dict) -> dict:
         # Preserve the exact rendered bytes of reports created before request-level evidence.
         facts += f" 같은 업무의 API 응답 {count}건과 기록된 감사 건수 합계가 같습니다. "
     facts += "두 번 복원한 뒤 모두 DB 해시가 초기값과 같고 세션과 감사 기록은 0건입니다."
+    if "page_schema" in evidence:
+        pages = [BrowserPageCounts.model_validate(page) for row in steps for page in row.get("pages", [])]
+        result["page_coverage"] = page_summary(pages)
+        facts += " " + " ".join(describe_pages(result["page_coverage"]))
     return dict(result, state="consistent", reason=None, facts=facts,
                 timeline=timeline, counts=dict(responses=count, screen_checks=screens, restores=restores))
 
@@ -233,6 +251,9 @@ def verify_saved(manifest: dict, result: dict, evidence: dict, digest: str, docu
         raise ValueError("Invalid VM metadata")
     if "audit_schema" in manifest and manifest["audit_schema"] != AUDIT_SCHEMA:
         raise ValueError("Unknown audit schema")
+    if ("page_schema" in manifest or "page_schema" in evidence) and (
+            manifest.get("page_schema") != PAGE_SCHEMA or evidence.get("page_schema") != PAGE_SCHEMA):
+        raise ValueError("Invalid page schema")
     if "held" in evidence:
         if evidence.keys() - {"held", "step"} or ("step" in evidence and (
                 type(evidence["step"]) is not int or not 0 <= evidence["step"] < len(_LABELS))):
@@ -270,6 +291,8 @@ def publish_review(raw: bytes, *, browser: bool, runs_root: Path, expected: str 
     with record_run(VM_REPORT, runs_root=runs_root) as run:
         manifest = dict(run.manifest(utc_now()), audit_schema=AUDIT_SCHEMA, mode="browser" if browser else "server",
                         source_sha256=hashlib.sha256(raw).hexdigest(), expected_sha256=expected)
+        if "page_schema" in evidence:
+            manifest["page_schema"] = PAGE_SCHEMA
         result = _result(manifest, evidence)
         publish_artifacts(run.directory, {
             "manifest.json": json.dumps(manifest, indent=2),

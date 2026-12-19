@@ -359,3 +359,52 @@ def test_all_concurrent_completion_orders_and_independent_digest(tmp_path):
         pair[2][0], pair[3][0] = pair[3][0], pair[2][0]
     assert review(tmp_path, data)[1]["state"] == "consistent"
     assert review(tmp_path, data, expected=sha256(original).hexdigest())[1]["reason"] == "digest"
+
+
+def page_trace():
+    data = trace()
+    data["page_schema"] = "page-counts-v1"
+    for row in data["workflow"][1::2]:
+        row["pages"] = [dict(
+            document=dict(forms=2, hidden_inputs=1, scripts=2, inline=1, same_origin=1, other_origin=0, unclassified=0),
+            cookies=dict(total=1, http_only=1, secure=1, strict=0, lax=1, none=0, unknown=0),
+        ) for _ in row["ui"]]
+    return data
+
+
+@pytest.mark.parametrize("channel", ["document", "cookies", None])
+def test_page_channels_are_independent_of_business_result(tmp_path, channel):
+    data = page_trace()
+    if channel:
+        data["workflow"][3]["pages"][0][channel] = None
+    folder, result = review(tmp_path, data)
+    pages = result["page_coverage"]
+    assert result["state"] == "consistent" and result["audit_matched"] == 26
+    assert pages["status"] == ("partial" if channel else "complete")
+    assert pages["document"]["totals"]["forms"] == (14 if channel == "document" else 16)
+    assert pages["cookies"]["totals"]["http_only"] == (7 if channel == "cookies" else 8)
+    facts = summarize_run(folder).facts
+    assert ("일부 미확인" in facts) == bool(channel)
+    assert result["facts"] in (folder / "report.md").read_text()
+
+
+@pytest.mark.parametrize("change", [
+    lambda data, rows: data.pop("page_schema"),
+    lambda data, rows: data.update(page_schema="unknown"),
+    lambda data, rows: data["workflow"][3].pop("pages"),
+    lambda data, rows: rows.pop(),
+    lambda data, rows: rows[0].pop("cookies"),
+    lambda data, rows: rows[0]["document"].update(forms=False),
+    lambda data, rows: rows[0]["document"].update(forms="2"),
+    lambda data, rows: rows[0]["document"].update(hidden_inputs=-1),
+    lambda data, rows: rows[0]["document"].update(other_origin=1),
+    lambda data, rows: rows[0]["cookies"].update(secure=2),
+    lambda data, rows: rows[0]["cookies"].update(none=1),
+    lambda data, rows: rows[0]["cookies"].update(name="private-marker"),
+])
+def test_malformed_page_evidence_is_held(tmp_path, change):
+    data = page_trace()
+    change(data, data["workflow"][1]["pages"])
+    folder, result = review(tmp_path, data)
+    assert result["state"] != "consistent" and "page_coverage" not in result
+    assert b"private-marker" not in (folder / "vm_evidence.json").read_bytes()

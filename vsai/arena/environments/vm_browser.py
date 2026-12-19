@@ -46,6 +46,7 @@ def verify_build(tree: Path, records: list[dict]) -> str:
 
 def stage(tree: Path) -> None:
     import playwright
+    from vsai.web.page_counts import DOCUMENT_SCRIPT
 
     driver = Path(playwright.__file__).parent / "driver"
     package = driver / "package"
@@ -68,6 +69,7 @@ def stage(tree: Path) -> None:
             dest = tree / "driver/package" / source.relative_to(package)
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(source, dest)
+    (tree / "driver/document.js").write_text(DOCUMENT_SCRIPT)
     shutil.copyfile(Path(__file__).with_name("vm_browser_guest.cjs"), tree / "driver/check.cjs")
     shutil.copyfile("/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf", tree / "fonts/regular.ttf")
     (tree / "etc/fonts/fonts.conf").write_text(
@@ -84,7 +86,20 @@ class DisplayMismatch(ValueError):
 
 def validate(record: dict, phase: str) -> None:
     """Require login, an unchanged reload, one edit, and a second reload for the same item."""
-    if (set(record) != {"item", "responses", "sha256", "ui", "version"}
+    fields = {"item", "responses", "sha256", "ui", "version"}
+    if "pages" in record:
+        from vsai.web.observation_model import BrowserPageCounts
+
+        fields.add("pages")
+        pages = record["pages"]
+        if not isinstance(pages, list) or len(pages) != 4:
+            raise DisplayMismatch("Missing page measurements")
+        try:
+            for page in pages:
+                BrowserPageCounts.model_validate(page)
+        except ValueError:
+            raise DisplayMismatch("Invalid page measurements") from None
+    if (set(record) != fields
             or not isinstance(record["version"], str) or not re.fullmatch(r"\d+(?:\.\d+){3}", record["version"])):
         raise DisplayMismatch("Missing or malformed browser evidence")
     expected = [["open", "open"]] * 2 + [["in_progress", "in_progress"]] * 2

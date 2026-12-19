@@ -113,14 +113,17 @@ def verify_local(result: dict, raw: list, audit: dict, manifest: dict, document:
     # Archived bundles may lack counts. Never infer an empty store from an old key list.
     snapshot_rows = browser_coverage.storage_snapshots(browser[0]) if browser else []
     current = ("browser_coverage" in manifest or "browser_coverage" in workflow
+               or any(s.page_counts is not None for b in browser for s in b.application_states)
                or any(b.skipped_snapshots is not None or b.browser_health_unavailable for b in browser))
     if current or "application_states_count" in workflow or "storage_counts_by_snapshot" in workflow:
         _require(bool(browser) and _count(workflow, "application_states_count") == len(snapshot_rows))
     if current or "storage_counts_by_snapshot" in workflow or any(row is not None for row in snapshot_rows):
         _require(bool(browser) and _same(workflow["storage_counts_by_snapshot"], snapshot_rows))
     if current:
-        _require(manifest.get("browser_coverage") == browser_coverage.FORMAT)
-        _require(_same(workflow["browser_coverage"], browser_coverage.coverage(browser[0])))
+        schema = manifest.get("browser_coverage")
+        _require(schema in (browser_coverage.FORMAT, browser_coverage.LEGACY_FORMAT))
+        expected = browser_coverage.coverage(browser[0], legacy=schema == browser_coverage.LEGACY_FORMAT)
+        _require(_same(workflow["browser_coverage"], expected))
         _require("browser_health" in workflow and browser[0].skipped_snapshots is not None)
         text = document.decode("utf-8").replace("\r\n", "\n")
         heading = browser_coverage.HEADING

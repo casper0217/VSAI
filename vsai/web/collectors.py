@@ -25,6 +25,7 @@ from urllib.parse import parse_qsl, urlsplit
 
 import httpx
 
+from vsai.web.page_counts import measure_page
 from vsai.web.observation_model import (
     AuthSessionState,
     BrowserApiCounts,
@@ -620,25 +621,7 @@ class PlaywrightObservationCollector(ObservationCollectorAdapter):
                     };
                     return {local: size('localStorage'), session: size('sessionStorage')};
                 }"""))
-                form_ids: list[str] = page.evaluate(
-                    "() => Array.from(document.querySelectorAll('form')).map((f, i) => f.getAttribute('data-testid') || f.getAttribute('action') || ('form_' + i))"
-                )
-                ctx_cookies = context.cookies()
-                ck_flags = tuple(
-                    CookieSecurityFlags(
-                        cookie_name=str(c.get("name", "")),
-                        http_only=bool(c.get("httpOnly", False)),
-                        secure=bool(c.get("secure", False)),
-                        same_site=(
-                            str(c.get("sameSite"))
-                            if str(c.get("sameSite")) in ("Strict", "Lax", "None")
-                            else "Missing"
-                        ),  # type: ignore[arg-type]
-                        path=str(c.get("path", "/")),
-                    )
-                    for c in ctx_cookies
-                    if c.get("name")
-                )
+                counts = measure_page(page)
                 # 화면 상태 관측 주체는 최초 배정 사용자(actor_role_id)로 추측하지 않고
                 # 실제 세션 응답에서 관측된 current_observed_actor를 사용한다(확인 불가 시 UNKNOWN).
                 live_actor = current_observed_actor["role"]
@@ -657,10 +640,9 @@ class PlaywrightObservationCollector(ObservationCollectorAdapter):
                         assigned_actor_role_id=actor_role_id,
                         auth_state=auth_state,
                         auth_state_basis=f"{step_label}: {basis}",
-                        visible_form_actions=tuple(sorted(set(form_ids))),
+                        page_counts=counts,
                         visible_api_endpoints=tuple(sorted(observed_api_paths)),
                         storage_counts=storage_counts,
-                        cookie_flags=ck_flags,
                     )
                 )
 

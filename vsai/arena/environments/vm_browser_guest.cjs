@@ -4,6 +4,26 @@ const { chromium } = require('./package');
 
 let step = 'launch';
 const codes = [];
+const documentScript = fs.readFileSync('/driver/document.js', 'utf8');
+
+async function measurePage(page, context) {
+  const url = page.url();
+  const document = await page.evaluate(documentScript).catch(() => null);
+  // Cookie metadata stays in the driver. Never expose it to page JavaScript.
+  const rows = await context.cookies([url]).catch(() => null);
+  if (page.url() !== url) return {document: null, cookies: null};
+  if (!rows || rows.some(r => typeof r.httpOnly !== 'boolean' || typeof r.secure !== 'boolean'))
+    return {document, cookies: null};
+  const cookies = {total: rows.length, http_only: 0, secure: 0, strict: 0, lax: 0, none: 0, unknown: 0};
+  for (const row of rows) {
+    if (row.httpOnly) cookies.http_only++;
+    if (row.secure) cookies.secure++;
+    if (['Strict', 'Lax', 'None'].includes(row.sameSite)) cookies[row.sameSite.toLowerCase()]++;
+    else cookies.unknown++;
+  }
+  return {document, cookies};
+}
+
 async function exercise({port, phase, item, role, passcode}) {
   const origin = 'http://127.0.0.1:' + port;
   const browser = await chromium.launch({
@@ -16,7 +36,7 @@ async function exercise({port, phase, item, role, passcode}) {
     context.setDefaultTimeout(35000);
     const page = await context.newPage();
     let seq = 0, blocked = 0, failed = 0;
-    const pending = [], ui = [];
+    const pending = [], ui = [], pages = [];
     await context.route('**/*', route => {
       const request = route.request();
       const url = new URL(request.url());
@@ -57,6 +77,7 @@ async function exercise({port, phase, item, role, passcode}) {
       const button = row.getByTestId('btn-status-' + item + '-' + expected);
       if (!await value.isVisible() || !await button.isVisible() || !await button.isDisabled())
         throw Error('missing state');
+      pages.push(await measurePage(page, context));
       ui.push([await value.innerText(), await status.getAttribute('data-workitem-status')]);
     }
     step = 'load';
@@ -92,7 +113,7 @@ async function exercise({port, phase, item, role, passcode}) {
     const responses = await Promise.all(pending);
     if (blocked || failed || seq !== responses.length || await element('error-banner').count())
       throw Error('incomplete');
-    return {ui, responses, version: browser.version()};
+    return {ui, responses, version: browser.version(), pages};
   } finally {
     await browser.close();
   }

@@ -237,6 +237,15 @@ def test_stack_a_report_matches_live_sqlite(tmp_path, monkeypatch, capsys, scena
     assert "콘솔 오류 1건" in summary.facts
 
     if scenario == "normal":
+        # Expected from the seven workflow steps, the React templates and the server's cookie policy.
+        pages = [state["page_counts"] for state in browser["application_states"]]
+        assert [p["document"]["forms"] for p in pages] == [1, 0, 1, 0, 0, 1, 1]
+        assert all(p["document"]["scripts"] == p["document"]["same_origin"] == 1
+                   and p["document"]["hidden_inputs"] == 0 for p in pages)
+        for page, count in zip(pages, [0, 1, 1, 1, 1, 1, 0], strict=True):
+            assert page["cookies"] == dict(total=count, http_only=count, secure=0,
+                                           strict=0, lax=count, none=0, unknown=0)
+        assert cli["browser_coverage"]["pages"]["status"] == "complete"
         # Leave the original intact. Recomputing a digest cannot make contradictory evidence valid.
         copy = shutil.copytree(folder, tmp_path / "edited" / folder.name)
         http["update_states"]["team"]["before_reset"] = "open"

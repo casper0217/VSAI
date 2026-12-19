@@ -21,7 +21,7 @@ import json
 import re
 from abc import ABC, abstractmethod
 from collections import Counter
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
@@ -323,6 +323,56 @@ class NormalizedNetworkEvent(BaseModel):
         return None if v is None else redact_inline_secrets_and_pii(v)
 
 
+_Count = Annotated[int, Field(ge=0)]
+
+
+class BrowserDocumentCounts(BaseModel):
+    """Main document elements, including inert script tags. No load or execution inference."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+    forms: _Count
+    hidden_inputs: _Count
+    scripts: _Count
+    inline: _Count
+    same_origin: _Count
+    other_origin: _Count
+    unclassified: _Count
+
+    @model_validator(mode="after")
+    def _partition(self) -> "BrowserDocumentCounts":
+        if self.scripts != self.inline + self.same_origin + self.other_origin + self.unclassified:
+            raise ValueError("Script categories must sum to the observed total")
+        return self
+
+
+class BrowserCookieCounts(BaseModel):
+    """Browser-effective attributes for the current URL. Flags can overlap."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+    total: _Count
+    http_only: _Count
+    secure: _Count
+    strict: _Count
+    lax: _Count
+    none: _Count
+    unknown: _Count
+
+    @model_validator(mode="after")
+    def _bounds(self) -> "BrowserCookieCounts":
+        if (max(self.http_only, self.secure) > self.total
+                or self.strict + self.lax + self.none + self.unknown != self.total):
+            raise ValueError("Cookie attributes disagree with the observed total")
+        return self
+
+
+class BrowserPageCounts(BaseModel):
+    """Null explicitly denotes a failed measurement of this channel."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+    document: BrowserDocumentCounts | None
+    cookies: BrowserCookieCounts | None
+
+
 class BrowserStorageCounts(BaseModel):
     """Per-snapshot item counts. None denotes inaccessible storage, not an empty store."""
 
@@ -350,6 +400,7 @@ class NormalizedApplicationState(BaseModel):
     visible_form_actions: tuple[str, ...] = ()
     visible_api_endpoints: tuple[str, ...] = ()
     storage_counts: BrowserStorageCounts | None = None
+    page_counts: BrowserPageCounts | None = None
     # Retained for round-tripping existing offline archives only.
     local_storage_key_names: tuple[str, ...] = ()
     session_storage_key_names: tuple[str, ...] = ()
@@ -357,6 +408,8 @@ class NormalizedApplicationState(BaseModel):
 
     @model_validator(mode="after")
     def _validate_storage_format(self) -> "NormalizedApplicationState":
+        if self.page_counts is not None and (self.visible_form_actions or self.cookie_flags):
+            raise ValueError("Page counts cannot be combined with legacy identifiers")
         if self.storage_counts is not None and (self.local_storage_key_names or self.session_storage_key_names):
             raise ValueError("Storage counts cannot be combined with legacy key names")
         return self
@@ -364,6 +417,11 @@ class NormalizedApplicationState(BaseModel):
     @model_serializer(mode="wrap")
     def _serialize_storage_format(self, handler: Any) -> dict[str, Any]:
         data = handler(self)
+        if self.page_counts is None:
+            data.pop("page_counts", None)
+        else:
+            data.pop("visible_form_actions", None)
+            data.pop("cookie_flags", None)
         if self.storage_counts is None:
             data.pop("storage_counts", None)
         # Only archived inputs that explicitly used the legacy schema retain it.
@@ -469,7 +527,8 @@ class NormalizedObservationBundle(BaseModel):
         if self.browser_health_unavailable and self.browser_health is not None:
             raise ValueError("Unavailable browser listeners cannot supply measured counts")
         if self.collector_kind != "playwright_cdp" and (
-                self.browser_health is not None or self.browser_health_unavailable or self.skipped_snapshots is not None):
+                self.browser_health is not None or self.browser_health_unavailable or self.skipped_snapshots is not None
+                or any(state.page_counts is not None for state in self.application_states)):
             raise ValueError("Browser counters require browser observations")
         return self
 
