@@ -6,12 +6,13 @@ import pytest
 from pydantic import ValidationError
 
 from vsai.web.har_review import Answer, Gaps, Plan, Reference, Review, main, score
-from vsai.web.run_summary import RunSummary
+from vsai.web.run_summary import RunSummary, SummaryConfig
+from vsai.web.summary_usage import SummaryBudget
 
 pytestmark = pytest.mark.fast
 EMPTY = Gaps(malformed=0, truncated=0, missing_id=0)
 MIXED = Gaps(malformed=1, truncated=2, missing_id=1)
-CONFIG = "c" * 64
+CONFIG = SummaryConfig(provider="local", model="mock", budget=SummaryBudget()).settings_sha256()
 
 
 def sample():
@@ -20,13 +21,16 @@ def sample():
         key = str(i) * 64
         facts = f"synthetic private input {i}"
         cases.append(Reference(case_sha256=key, facts_sha256=hashlib.sha256(facts.encode()).hexdigest(),
-                               reviewer_a=i + 1, reviewer_b=2 - i, parsed=2, expected=expected))
-        baseline = RunSummary(provider="offline", model=None, facts=facts)
-        assisted = RunSummary(provider="local", model="mock", facts=facts, commentary="private model text", attempts=1,
+                               reviewer_a=i + 1, reviewer_b=2 - i, parsed=2, expected=expected,
+                               position_a=i + 1, position_b=i + 1))
+        common = dict(facts=facts, case_sha256=key, evidence_check="saved_observations_consistent")
+        baseline = RunSummary(provider="offline", model=None, **common)
+        assisted = RunSummary(provider="local", model="mock", **common, settings_sha256=CONFIG,
+                              commentary="private model text", attempts=1,
                               elapsed_ms=500, input_tokens=20, output_tokens=5)
-        rows.append(Review.from_summary(baseline, case_sha256=key, reviewer=i + 1,
+        rows.append(Review.from_summary(baseline, position=i + 1, reviewer=i + 1,
                                         answer=Answer(gaps=expected, hold=bool(i), review_ms=2000)))
-        rows.append(Review.from_summary(assisted, case_sha256=key, reviewer=2 - i, settings_sha256=CONFIG,
+        rows.append(Review.from_summary(assisted, position=i + 1, reviewer=2 - i,
                                         answer=Answer(gaps=expected, hold=bool(i), review_ms=1000 + i * 200)))
     return Plan(origin="synthetic", budget_usd=0.3, settings_sha256=CONFIG, cases=cases), rows
 
@@ -93,7 +97,9 @@ def test_zero_parsed_is_counted_without_model_or_time_estimate():
     plan, rows = sample()
     plan.cases = plan.cases[:1]
     plan.cases[0].parsed = 0
+    plan.cases[0].position_a = plan.cases[0].position_b = None
     for row in rows[:2]:
+        row.position = None
         row.answer, row.status, row.attempts = None, "no_data", 0
         row.input_tokens = row.output_tokens = row.wait_ms = 0
     result = score(plan, rows[:2])
@@ -130,7 +136,7 @@ def test_strict_contract_rejects_duplicate_reviewers_and_negative_counts():
 def test_successful_assisted_condition_requires_commentary():
     with pytest.raises(ValueError, match="commentary"):
         Review.from_summary(RunSummary(provider="local", model="mock", facts="facts", attempts=1),
-                            case_sha256="a" * 64, reviewer=2, settings_sha256=CONFIG, answer=None)
+                            position=1, reviewer=2, answer=None)
 
 
 @pytest.mark.parametrize("status", ["budget_blocked", "refused", "invalid_response", "request_failed"])
@@ -178,9 +184,13 @@ def test_one_sided_assignment_is_visible_even_if_scores_are_perfect(tmp_path, ca
 def test_empty_cases_cannot_supply_controls_or_cross_reviewers():
     plan, rows = sample()
     plan.cases[0].parsed = 0
+    plan.cases[0].position_a = plan.cases[0].position_b = None
     for row in rows[:2]:
+        row.position = None
         row.answer, row.status, row.attempts = None, "no_data", 0
         row.input_tokens = row.output_tokens = row.wait_ms = 0
+    plan.cases[1].position_a = plan.cases[1].position_b = 1
+    rows[2].position = rows[3].position = 1
     check = score(plan, rows)["plan_check"]
     assert check["no_data"] == 1 and check["normal"] == 0
     assert "no_normal_control" in check["issues"] and "reviewers_not_crossed" in check["issues"]
@@ -188,7 +198,8 @@ def test_empty_cases_cannot_supply_controls_or_cross_reviewers():
 
 def test_plan_check_separates_case_mix_from_overall_assignment(tmp_path, capsys):
     plan, _ = sample()
-    plan.cases.extend(c.model_copy(update={"case_sha256": str(i + 2) * 64})
+    plan.cases.extend(c.model_copy(update={"case_sha256": str(i + 2) * 64,
+                                           "position_a": i + 3, "position_b": i + 3})
                       for i, c in enumerate(plan.cases[:]))
     path = tmp_path / "plan.json"
     path.write_text(plan.model_dump_json())
@@ -232,7 +243,9 @@ def test_no_gap_and_no_readable_records_are_not_evidence():
     assert score(plan, rows)["plan_check"]["issues"] == ["no_incomplete_case"]
     for case in plan.cases:
         case.parsed = 0
+        case.position_a = case.position_b = None
     for row in rows:
+        row.position = None
         row.answer, row.status, row.attempts = None, "no_data", 0
         row.input_tokens = row.output_tokens = row.wait_ms = 0
     result = score(plan, rows)
@@ -244,7 +257,8 @@ def test_preflight_rejects_responses_and_detects_overall_workload(tmp_path, caps
     plan, _ = sample()
     for idx, case in enumerate(plan.cases[:]):
         plan.cases.append(case.model_copy(update={"case_sha256": str(idx + 2) * 64,
-                                                 "reviewer_a": 1, "reviewer_b": 2}))
+                                                 "reviewer_a": 1, "reviewer_b": 2,
+                                                 "position_a": idx + 3, "position_b": idx + 3}))
     path = tmp_path / "plan.json"
     path.write_text(plan.model_dump_json())
     with pytest.raises(SystemExit) as exc:
@@ -254,3 +268,60 @@ def test_preflight_rejects_responses_and_detects_overall_workload(tmp_path, caps
     report = json.loads(capsys.readouterr().out)
     assert "reviewer_load_imbalance" in report["plan_check"]["issues"]
     assert report["plan_check"]["reviewers_in_one_arm"] == 0
+
+
+@pytest.mark.parametrize("position", [None, 1, 3])
+def test_missing_duplicate_and_skipped_positions_rejected_before_reviews(tmp_path, capsys, position):
+    plan, _ = sample()
+    plan.cases[1].position_b = position
+    path = tmp_path / "plan.json"
+    path.write_text(plan.model_dump_json())
+    with pytest.raises(SystemExit) as exc:
+        main([str(path), "--check-plan"])
+    assert exc.value.code == 2
+    assert not capsys.readouterr().out
+
+
+def test_order_balance_is_independent_of_case_mix_and_workload(tmp_path, capsys):
+    plan, rows = sample()
+    # Both reviewers begin with A, even though each has one A and one B.
+    plan.cases[0].position_b, plan.cases[1].position_a = 2, 1
+    rows[1].position, rows[2].position = 2, 1
+    path = tmp_path / "plan.json"
+    path.write_text(plan.model_dump_json())
+    assert main([str(path), "--check-plan"]) == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["plan_check"]["issues"] == ["presentation_order_imbalance"]
+    assert result["plan_check"]["imbalanced_positions"] == 2
+    assert score(plan, rows)["plan_check"] == result["plan_check"]
+
+
+def test_failed_attempt_retains_its_place_and_empty_case_has_none():
+    plan, rows = sample()
+    rows[1].status, rows[1].answer = "timeout", None
+    assert score(plan, rows)["incomplete_pairs"] == 1
+    rows[1].position = None
+    with pytest.raises(ValueError, match="position"):
+        score(plan, rows)
+    plan.cases[0].parsed = 0
+    with pytest.raises(ValueError, match="Empty cases"):
+        score(plan, rows)
+
+
+@pytest.mark.parametrize("field", ["case_sha256", "evidence_check", "settings_sha256"])
+def test_conversion_never_substitutes_plan_values_for_missing_evidence(field):
+    summary = RunSummary(provider="local", model="mock", facts="facts", commentary="mock",
+                         case_sha256="1" * 64, evidence_check="saved_observations_consistent",
+                         settings_sha256=CONFIG, attempts=1)
+    setattr(summary, field, None)
+    with pytest.raises(ValueError):
+        Review.from_summary(summary, reviewer=1, position=1, answer=None)
+
+
+@pytest.mark.parametrize("value", [True, 0, -1, 1.5, "1"])
+def test_positions_are_strict_positive_integers(value):
+    plan, rows = sample()
+    with pytest.raises(ValidationError):
+        Reference.model_validate({**plan.cases[0].model_dump(), "position_a": value})
+    with pytest.raises(ValidationError):
+        Review.model_validate({**rows[0].model_dump(), "position": value})

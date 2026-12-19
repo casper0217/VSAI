@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 from decimal import Decimal
 import hashlib
 import json
@@ -17,6 +17,15 @@ from vsai.web.run_summary import RunSummary
 Digest = Annotated[str, Field(pattern=r"^[0-9a-f]{64}$")]
 Count = Annotated[int, Field(ge=0)]
 Reviewer = Annotated[int, Field(gt=0)]
+Position = Annotated[int, Field(gt=0)]
+
+
+class ReviewOrderError(ValueError):
+    """Invalid planned positions or a recorded deviation from them."""
+
+
+class ReviewSettingsError(ValueError):
+    """The recorded summary settings do not match the plan."""
 
 
 class Record(BaseModel):
@@ -38,6 +47,8 @@ class Reference(Record):
     facts_sha256: Digest
     reviewer_a: Reviewer
     reviewer_b: Reviewer
+    position_a: Position | None = None
+    position_b: Position | None = None
     parsed: Count
     expected: Gaps
 
@@ -65,6 +76,7 @@ class Review(Record):
     case_sha256: Digest
     facts_sha256: Digest
     reviewer: Reviewer
+    position: Position | None
     arm: Literal["A", "B"]
     answer: Answer | None
     status: Literal["ok", "no_data", "refused", "invalid_response", "timeout", "request_failed", "budget_blocked"]
@@ -76,24 +88,51 @@ class Review(Record):
     cost_usd: Annotated[float, Field(ge=0)] | Literal["UNKNOWN"]
 
     @classmethod
-    def from_summary(cls, summary: RunSummary, *, case_sha256: str, reviewer: int,
-                     answer: Answer | None, settings_sha256: str | None = None):
+    def from_summary(cls, summary: RunSummary, *, reviewer: int, position: int | None,
+                     answer: Answer | None):
         """Discard model text, model name, run IDs, and the cumulative ledger."""
         if summary.provider not in {"offline", "local", "openai"}:
             raise ValueError("Unknown summary provider")
         if (summary.provider != "offline" and summary.status == "ok") != bool(summary.commentary):
             raise ValueError("Summary commentary does not match the assigned condition")
-        return cls(case_sha256=case_sha256, reviewer=reviewer, answer=answer, settings_sha256=settings_sha256,
+        if not summary.evidence_check or not summary.case_sha256:
+            raise ValueError("Expected a checked HAR report")
+        if (summary.provider == "offline") != (summary.settings_sha256 is None):
+            raise ValueError("Unexpected or missing request settings")
+        return cls(case_sha256=summary.case_sha256, reviewer=reviewer, position=position, answer=answer,
+                   settings_sha256=summary.settings_sha256,
                    facts_sha256=hashlib.sha256(summary.facts.encode()).hexdigest(),
                    arm="A" if summary.provider == "offline" else "B", status=summary.status,
                    attempts=summary.attempts, wait_ms=summary.elapsed_ms, cost_usd=summary.cost_usd,
                    input_tokens=summary.input_tokens, output_tokens=summary.output_tokens)
 
 
+def _check_positions(cases: list[Reference]) -> int:
+    """Compare arms at each ordinal within reviewers, independently of JSON row order."""
+    positions = defaultdict(list)
+    balance = Counter()
+    for case in cases:
+        for reviewer, position, sign in ((case.reviewer_a, case.position_a, 1),
+                                         (case.reviewer_b, case.position_b, -1)):
+            if not case.parsed:
+                if position is not None:
+                    raise ReviewOrderError("Empty cases cannot occupy a review position")
+                continue
+            if position is None:
+                raise ReviewOrderError("Missing planned review position")
+            positions[reviewer].append(position)
+            balance[position] += sign
+    for sequence in positions.values():
+        if sorted(sequence) != list(range(1, len(sequence) + 1)):
+            raise ReviewOrderError("Review positions must be unique and consecutive for each reviewer")
+    return sum(abs(delta) > 1 for delta in balance.values())
+
+
 def check_plan(plan: Plan) -> dict:
     """Check the proposed allocation without opening responses or exposing the key."""
     if len({c.case_sha256 for c in plan.cases}) != len(plan.cases):
         raise ValueError("Duplicate planned case")
+    imbalanced = _check_positions(plan.cases)
     eligible = [c for c in plan.cases if c.parsed]
     # One extra assignment may be unavoidable with an odd number of cases.
     a, b = Counter(), Counter()
@@ -119,10 +158,13 @@ def check_plan(plan: Plan) -> dict:
         issues.append("reviewer_load_imbalance")
     if any(abs(mix_a[k] - mix_b[k]) > 1 for k in mix_a.keys() | mix_b.keys()):
         issues.append("case_mix_imbalance")
+    if imbalanced:
+        issues.append("presentation_order_imbalance")
     return {
         "normal": normal, "incomplete": len(eligible) - normal,
         "no_data": len(plan.cases) - len(eligible),
         "reviewers": len(a.keys() | b.keys()), "reviewers_in_one_arm": one_arm,
+        "imbalanced_positions": imbalanced,
         "repeated_facts": len(eligible) - len({c.facts_sha256 for c in eligible}),
         "issues": issues,
     }
@@ -147,8 +189,10 @@ def score(plan: Plan, reviews: list[Review]) -> dict:
         for row in rows:
             ref = cases[row.case_sha256]
             assigned = ref.reviewer_a if arm == "A" else ref.reviewer_b
+            if row.position != (ref.position_a if arm == "A" else ref.position_b):
+                raise ReviewOrderError("Review position differs from the frozen plan")
             if row.settings_sha256 != (plan.settings_sha256 if arm == "B" else None):
-                raise ValueError("Configuration differs from the frozen plan")
+                raise ReviewSettingsError("Configuration differs from the frozen plan")
             if row.reviewer != assigned or row.facts_sha256 != ref.facts_sha256:
                 raise ValueError("Assignment or facts differ from the frozen plan")
             if (ref.parsed == 0) != (row.status == "no_data"):
@@ -239,6 +283,10 @@ def main(argv=None) -> int:
         entries = json.loads(args.reviews.read_bytes(), object_pairs_hook=_unique_fields)
         reviews = TypeAdapter(list[Review]).validate_python(entries)
         result = score(plan, reviews)
+    except ReviewOrderError:
+        parser.error("검토자별 제시 순번은 1부터 연속이어야 하며 기록과 계획이 일치해야 합니다. 빈 사례는 제외하세요.")
+    except ReviewSettingsError:
+        parser.error("요약 설정 해시가 고정한 계획과 일치하지 않습니다.")
     except (ValueError, OSError, RecursionError):
         parser.error("평가 계획, 배정, 집계 또는 응답 기록을 확인하세요.")
     print(json.dumps({**result, "plan_sha256": args.plan_sha256}, indent=2))

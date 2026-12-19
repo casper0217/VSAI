@@ -145,8 +145,8 @@ def _checked_result(directory: Path, layout: ReportFormat, run_id: str) -> tuple
     return result, digests
 
 
-def load_report(directory: str | Path) -> tuple[ReportFormat, dict]:
-    """Return the checked layout and its result from a single status read."""
+def load_report_with_digest(directory: str | Path) -> tuple[ReportFormat, dict, str]:
+    """Return the digest of the exact result bytes checked against the saved observations."""
     folder = Path(directory)
     if folder.is_symlink():
         raise ValueError("Linked report directory")
@@ -161,8 +161,13 @@ def load_report(directory: str | Path) -> tuple[ReportFormat, dict]:
             result, digests = _checked_result(folder, layout, status["run_id"])
             if status.get("artifact_sha256") != digests:
                 raise ReportEvidenceError("Report artifact digest missing or mismatched")
-            return layout, result
+            return layout, result, digests[layout.result]
     raise ValueError("Unknown report format or missing run_id")
+
+
+def load_report(directory: str | Path) -> tuple[ReportFormat, dict]:
+    layout, result, _ = load_report_with_digest(directory)
+    return layout, result
 
 
 def load_run_result(directory: str | Path) -> dict:

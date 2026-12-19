@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sqlite3
@@ -14,8 +15,19 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from vsai.web.observation_model import BrowserApiCounts
 from vsai.web.report_evidence import ReportEvidenceError
-from vsai.web.report_run import HAR_REPORT, LOCAL_REPORT, ReportFormat, load_report
+from vsai.web.report_run import HAR_REPORT, LOCAL_REPORT, ReportFormat, load_report_with_digest
 from vsai.web.summary_usage import OUTPUT_LIMIT, SummaryBudget, UsageTotals, reserve, settle
+
+
+REQUEST_TIMEOUT = 30
+SYSTEM_PROMPT = (
+    "한국어로 운영 기록을 읽는 담당자에게 관측 범위와 누락이 해석에 미치는 영향을 "
+    "두 문장 이내로 설명하세요. 제공된 집계만 사용하고 원인이나 보안 판정을 추측하지 마세요."
+)
+
+
+class SummarySettingsError(ValueError):
+    """The request does not match the pre-registered summary settings."""
 
 
 class SummaryConfig(BaseModel):
@@ -35,6 +47,24 @@ class SummaryConfig(BaseModel):
             raise ValueError("Offline summaries do not use a model")
         return self
 
+    def request_template(self) -> tuple[str, dict]:
+        """Build the case-independent request before attaching facts or credentials."""
+        if self.provider == "offline":
+            raise ValueError("Offline summaries have no model request")
+        if self.provider == "openai":
+            url = "https://api.openai.com/v1/chat/completions"
+            limit = {"max_completion_tokens": OUTPUT_LIMIT}
+        else:
+            url = f"http://127.0.0.1:{self.port}/v1/chat/completions"
+            limit = {"max_tokens": OUTPUT_LIMIT}
+        return url, {"model": self.model, "messages": [{"role": "system", "content": SYSTEM_PROMPT}], **limit}
+
+    def settings_sha256(self) -> str | None:
+        if self.provider == "offline":
+            return None
+        url, payload = self.request_template()
+        return _settings_digest(self, url, payload)
+
     @classmethod
     def from_env(cls) -> SummaryConfig:
         provider = os.getenv("VSAI_SUMMARY_PROVIDER", "offline")
@@ -46,10 +76,21 @@ class SummaryConfig(BaseModel):
         return cls(provider=provider, model=model, port=os.getenv("VSAI_SUMMARY_PORT", "11434"))
 
 
+def _settings_digest(config: SummaryConfig, url: str, template: dict) -> str:
+    settings = {
+        "provider": config.provider, "url": url, "template": template, "timeout": REQUEST_TIMEOUT,
+        "budget": config.budget.model_dump(mode="json", exclude={"ledger"}),
+    }
+    raw = json.dumps(settings, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
 class RunSummary(BaseModel):
     provider: str
     model: str | None
     facts: str
+    case_sha256: str | None = None
+    settings_sha256: str | None = None
     evidence_check: Literal["saved_observations_consistent"] | None = None
     commentary: str | None = None
     status: Literal["ok", "no_data", "refused", "invalid_response", "timeout", "request_failed",
@@ -161,15 +202,22 @@ def _parse_response(response: httpx.Response, summary: RunSummary) -> None:
 
 
 def summarize_run(directory: str | Path, config: SummaryConfig | None = None,
-                  *, transport: httpx.BaseTransport | None = None) -> RunSummary:
+                  *, transport: httpx.BaseTransport | None = None,
+                  expected_settings_sha256: str | None = None) -> RunSummary:
     """Post-process one completed report. Never retry or switch providers on errors."""
     config = config or SummaryConfig.from_env()
-    layout, result = load_report(directory)
+    layout, result, digest = load_report_with_digest(directory)
     if layout == LOCAL_REPORT and config.provider == "openai":
         raise ValueError("Local lab reports cannot use external providers")
     facts, observed = _facts(layout, result)
     summary = RunSummary(provider=config.provider, model=config.model, facts=facts,
+                         case_sha256=digest if layout == HAR_REPORT else None,
                          evidence_check="saved_observations_consistent")
+    if config.provider != "offline":
+        url, payload = config.request_template()
+        summary.settings_sha256 = _settings_digest(config, url, payload)
+    if expected_settings_sha256 is not None and expected_settings_sha256 != summary.settings_sha256:
+        raise SummarySettingsError("Summary settings differ from the frozen plan")
     if not observed:
         summary.status = "no_data"
         return summary
@@ -182,23 +230,7 @@ def summarize_run(directory: str | Path, config: SummaryConfig | None = None,
         if not key or not key.isascii() or not key.isprintable():
             raise ValueError("OPENAI_API_KEY is missing or invalid")
         headers["Authorization"] = f"Bearer {key}"
-        url = "https://api.openai.com/v1/chat/completions"
-        limit = {"max_completion_tokens": OUTPUT_LIMIT}
-    else:
-        url = f"http://127.0.0.1:{config.port}/v1/chat/completions"
-        limit = {"max_tokens": OUTPUT_LIMIT}
-
-    payload = {
-        "model": config.model,
-        "messages": [
-            {"role": "system", "content": (
-                "한국어로 운영 기록을 읽는 담당자에게 관측 범위와 누락이 해석에 미치는 영향을 "
-                "두 문장 이내로 설명하세요. 제공된 집계만 사용하고 원인이나 보안 판정을 추측하지 마세요."
-            )},
-            {"role": "user", "content": summary.facts},
-        ],
-        **limit,
-    }
+    payload["messages"].append({"role": "user", "content": summary.facts})
     input_bytes = sum(len(m["content"].encode("utf-8")) for m in payload["messages"])
     if config.budget.ledger.resolve().is_relative_to(Path(directory).resolve()):
         raise ValueError("The usage ledger must be outside the original run")
@@ -213,7 +245,7 @@ def summarize_run(directory: str | Path, config: SummaryConfig | None = None,
     summary.input_tokens = summary.output_tokens = None
     start = perf_counter()
     try:
-        with httpx.Client(transport=transport, timeout=30, follow_redirects=False, trust_env=False) as client:
+        with httpx.Client(transport=transport, timeout=REQUEST_TIMEOUT, follow_redirects=False, trust_env=False) as client:
             summary.attempts = 1
             response = client.post(url, headers=headers, json=payload)
             _parse_response(response, summary)
@@ -231,14 +263,27 @@ def summarize_run(directory: str | Path, config: SummaryConfig | None = None,
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("directory", type=Path, help="완료된 실행 폴더")
+    parser.add_argument("directory", type=Path, nargs="?", help="완료된 실행 폴더")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--settings-sha256", action="store_true", help="모델 호출 없이 설정 해시만 출력합니다.")
+    mode.add_argument("--expect-settings-sha256", help="고정한 설정과 다르면 호출 전에 중단합니다.")
     args = parser.parse_args()
+    if args.settings_sha256 != (args.directory is None):
+        parser.error("설정 해시 조회에는 폴더를 생략하고 요약할 때는 실행 폴더를 지정하세요.")
     try:
         config = SummaryConfig.from_env()
     except ValueError:
         parser.error("요약 제공자와 모델, 포트, 예산 및 단가 설정을 확인하세요.")
     try:
-        summary = summarize_run(args.directory, config)
+        if args.settings_sha256:
+            digest = config.settings_sha256()
+            if digest is None:
+                parser.error("모델 설정을 확인하려면 local 또는 openai를 선택하세요.")
+            print(digest)
+            return 0
+        summary = summarize_run(args.directory, config, expected_settings_sha256=args.expect_settings_sha256)
+    except SummarySettingsError:
+        parser.error("요약 설정 해시가 일치하지 않아 예산 예약과 모델 요청 전에 중단했습니다.")
     except ReportEvidenceError:
         parser.error("저장된 관측 기록과 집계 또는 파일 해시를 확인할 수 없어 요약을 중단했습니다.")
     except sqlite3.Error:

@@ -334,19 +334,147 @@ def test_har_summary_to_paired_review_scoring(har):
             "usage": {"prompt_tokens": 20, "completion_tokens": 4}})
 
     case = hashlib.sha256((har / "workflow_report.json").read_bytes()).hexdigest()
-    settings = hashlib.sha256(b"mock-settings").hexdigest()
+    config = SummaryConfig(provider="local", model="mock")
+    settings = config.settings_sha256()
     a = summarize_run(har, SummaryConfig(), transport=httpx.MockTransport(no_call))
     gaps = Gaps(malformed=1, truncated=1, missing_id=1)
     ref = Reference(case_sha256=case, facts_sha256=hashlib.sha256(a.facts.encode()).hexdigest(),
-                    reviewer_a=1, reviewer_b=2, parsed=1, expected=gaps)
+                    reviewer_a=1, reviewer_b=2, parsed=1, expected=gaps, position_a=1, position_b=1)
     plan = Plan(origin="synthetic", settings_sha256=settings, cases=[ref], budget_usd=0)
-    b = summarize_run(har, SummaryConfig(provider="local", model="mock"),
-                      transport=httpx.MockTransport(reply))
+    b = summarize_run(har, config, expected_settings_sha256=settings, transport=httpx.MockTransport(reply))
+    assert b.case_sha256 == a.case_sha256 == case
+    assert a.settings_sha256 is None and b.settings_sha256 == settings
     answer = Answer(gaps=gaps, hold=True, review_ms=1000)
-    rows = [Review.from_summary(a, case_sha256=case, reviewer=1, answer=answer),
-            Review.from_summary(b, case_sha256=case, reviewer=2, settings_sha256=settings, answer=answer)]
+    rows = [Review.from_summary(a, position=1, reviewer=1, answer=answer),
+            Review.from_summary(b, position=1, reviewer=2, answer=answer)]
     result = score(plan, rows)
     assert result["completed_pairs"] == 1
     assert result["B"]["correct_of_eligible"] == [1, 1]
     assert result["B"]["known_output_tokens"] == 4
     assert "private-run" not in json.dumps(result)
+
+
+@pytest.mark.parametrize("change", ["model", "provider", "port", "prompt", "limit", "budget", "rates", "timeout"])
+def test_changed_settings_block_before_transport_or_budget(har, monkeypatch, change):
+    from vsai.web import run_summary
+    from vsai.web.summary_usage import SummaryBudget
+
+    config = SummaryConfig(provider="local", model="mock")
+    frozen = config.settings_sha256()
+    if change == "prompt":
+        monkeypatch.setattr(run_summary, "SYSTEM_PROMPT", "changed")
+    elif change == "limit":
+        monkeypatch.setattr(run_summary, "OUTPUT_LIMIT", 128)
+    elif change == "timeout":
+        monkeypatch.setattr(run_summary, "REQUEST_TIMEOUT", 10)
+    elif change in {"budget", "rates"}:
+        values = ({"max_calls": 3} if change == "budget" else
+                  {"input_usd_per_million": 1, "output_usd_per_million": 2})
+        config = SummaryConfig(provider="local", model="mock",
+                               budget=SummaryBudget(ledger=config.budget.ledger, **values))
+    else:
+        config = config.model_copy(update={change: {"model": "other", "port": 9000, "provider": "openai"}[change]})
+    assert config.settings_sha256() != frozen
+    with pytest.raises(ValueError, match="settings"):
+        summarize_run(har, config, expected_settings_sha256=frozen, transport=httpx.MockTransport(no_call))
+    assert not config.budget.ledger.exists()
+
+
+def test_print_settings_digest_without_report_credentials_or_ledger(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("VSAI_SUMMARY_PROVIDER", "openai")
+    monkeypatch.setenv("VSAI_SUMMARY_MODEL", "mock")
+    monkeypatch.setattr(sys, "argv", ["summary", "--settings-sha256"])
+    assert main() == 0
+    digest = capsys.readouterr().out.strip()
+    assert digest == SummaryConfig.from_env().settings_sha256() and len(digest) == 64
+    monkeypatch.setenv("OPENAI_API_KEY", "test-only")
+    monkeypatch.setenv("VSAI_SUMMARY_LEDGER", str(tmp_path / "other.sqlite3"))
+    assert main() == 0 and capsys.readouterr().out.strip() == digest
+    assert not list(tmp_path.iterdir())
+
+
+def test_cli_rejects_wrong_settings_before_use(har, monkeypatch, capsys):
+    monkeypatch.setenv("VSAI_SUMMARY_PROVIDER", "local")
+    monkeypatch.setenv("VSAI_SUMMARY_MODEL", "mock")
+    monkeypatch.setattr(sys, "argv", ["summary", str(har), "--expect-settings-sha256", "0" * 64])
+    with pytest.raises(SystemExit) as exc:
+        main()
+    captured = capsys.readouterr()
+    assert exc.value.code == 2 and not captured.out and "요약 설정 해시" in captured.err
+    assert not SummaryConfig.from_env().budget.ledger.exists()
+
+
+def test_frozen_review_plan_through_saved_har_and_cli(har, tmp_path, capsys):
+    """Two crossed reviewers, synthetic answers and in-memory model responses only."""
+    import hashlib
+
+    from vsai.web.har_review import Answer, Gaps, Plan, Reference, Review, main as review_cli
+
+    entry = {"request": {"method": "GET", "url": "https://example.invalid/"},
+             "response": {"status": 200}, "_request_id": "example-id"}
+    imported = HarObservationCollector(har_source={"log": {"version": "1.2", "entries": [entry]}}
+                                       ).import_har_with_metadata(target_app_id="synthetic")
+    normal = tmp_path / "normal"
+    generate_business_workflow_report(imported, output_dir=normal)
+    config = SummaryConfig(provider="local", model="planned-model")
+    folders = [normal, har]
+    baselines = [summarize_run(folder, SummaryConfig()) for folder in folders]
+    refs = []
+    for index, baseline in enumerate(baselines):
+        refs.append(Reference(
+            case_sha256=hashlib.sha256((folders[index] / "workflow_report.json").read_bytes()).hexdigest(),
+            facts_sha256=hashlib.sha256(baseline.facts.encode()).hexdigest(),
+            position_a=index + 1, position_b=index + 1, reviewer_a=index + 1, reviewer_b=2 - index,
+            parsed=1, expected=Gaps(malformed=index, truncated=index, missing_id=index),
+        ))
+    plan = Plan(origin="synthetic", settings_sha256=config.settings_sha256(), cases=refs, budget_usd=0)
+    plan_file, reviews_file = tmp_path / "plan.json", tmp_path / "reviews.json"
+    plan_file.write_text(plan.model_dump_json())
+    assert review_cli([str(plan_file), "--check-plan"]) == 0
+    frozen = json.loads(capsys.readouterr().out)
+    assert not frozen["plan_check"]["issues"] and not config.budget.ledger.exists()
+
+    def reply(request):
+        assert json.loads(request.content)["messages"][1]["content"] in {a.facts for a in baselines}
+        return httpx.Response(200, json={
+            "choices": [{"finish_reason": "stop", "message": {"content": "mock commentary"}}],
+            "usage": {"prompt_tokens": 20, "completion_tokens": 4},
+        })
+
+    rows = []
+    for index, folder in enumerate(folders):
+        b = summarize_run(folder, config, expected_settings_sha256=plan.settings_sha256,
+                          transport=httpx.MockTransport(reply))
+        # Simulated review entries, never sent to the provider.
+        answer = Answer(gaps=Gaps(malformed=index, truncated=index, missing_id=index),
+                        hold=bool(index), review_ms=1000)
+        rows.append(Review.from_summary(baselines[index], reviewer=index + 1, position=index + 1, answer=answer))
+        rows.append(Review.from_summary(b, reviewer=2 - index, position=index + 1, answer=answer))
+    args = [str(plan_file), str(reviews_file), "--plan-sha256", frozen["plan_sha256"]]
+
+    def save(path):
+        path.write_text(json.dumps([row.model_dump() for row in reversed(rows)]))
+        return [args[0], str(path), *args[2:]]
+
+    save(reviews_file)
+    assert review_cli(args) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["completed_pairs"] == result["B"]["calls"] == 2
+    assert result["within_budget"] and result["plan_check"] == frozen["plan_check"]
+    for text in ("planned-model", "mock commentary", "private-run", "private.invalid", "HAR 기록"):
+        assert text not in reviews_file.read_text() + json.dumps(result, ensure_ascii=False)
+
+    # Swap one reviewer's actual order while preserving every assignment and pair.
+    rows[0].position, rows[3].position = 2, 1
+    with pytest.raises(SystemExit) as exc:
+        review_cli(save(tmp_path / "wrong-order.json"))
+    captured = capsys.readouterr()
+    assert exc.value.code == 2 and not captured.out and "제시 순번" in captured.err
+    rows[0].position, rows[3].position = 1, 2
+    # Even if an operator skipped the optional pre-call guard, scoring must catch model drift.
+    other = summarize_run(normal, SummaryConfig(provider="local", model="other"), transport=httpx.MockTransport(reply))
+    rows[1] = Review.from_summary(other, reviewer=2, position=1, answer=rows[1].answer)
+    with pytest.raises(SystemExit) as exc:
+        review_cli(save(tmp_path / "wrong-settings.json"))
+    captured = capsys.readouterr()
+    assert exc.value.code == 2 and not captured.out and "설정 해시" in captured.err
