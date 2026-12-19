@@ -33,6 +33,11 @@ busybox mount -t proc proc /proc
 boot=$(busybox cat /proc/sys/kernel/random/boot_id)
 [ -b /dev/vda ] && [ ! -e /dev/vdb ] || exit 1
 [ "$(busybox cat /sys/block/vda/size)" = 32768 ] || exit 1
+if [ -f /stack.py ]; then
+    busybox mount -t ext4 /dev/vda /state
+    busybox ip link set lo up
+    exec /usr/bin/python3 -I -S -B /stack.py
+fi
 write_state() {
     printf '%s' "$1" > /memory
     busybox dd if=/memory of=/dev/vda bs=8 count=1 conv=fsync 2>/dev/null
@@ -78,7 +83,8 @@ _ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "HOME": "/nonexistent"}
 _TIMEOUT = 90
 
 
-def _prepare(root: Path, kernel: Path, expected: str, inputs: tuple[bytes, bytes] | None = None) -> str:
+def _prepare(root: Path, kernel: Path, expected: str, inputs: tuple[bytes, bytes] | None = None,
+             *, stack_a: bool = False) -> str:
     if not re.fullmatch("[a-f0-9]{64}", expected) or not kernel.is_file():
         raise ValueError("A trusted kernel and a full lowercase SHA-256 are required")
     if not 0 < kernel.stat().st_size <= 128 * 1024 * 1024:
@@ -95,7 +101,10 @@ def _prepare(root: Path, kernel: Path, expected: str, inputs: tuple[bytes, bytes
     (tree / "bin/busybox").chmod(0o755)
     (tree / "init").write_bytes(_INIT)
     (tree / "init").chmod(0o755)
-    if inputs:
+    if stack_a:
+        from .vm_stack import stage
+        stage(tree)
+    elif inputs:
         from .vm_review import stage
         stage(tree, inputs)
     # Only the explicit guest tree is included. The kernel stays outside the archive.
@@ -106,8 +115,12 @@ def _prepare(root: Path, kernel: Path, expected: str, inputs: tuple[bytes, bytes
     with (root / "initrd").open("xb") as out:
         subprocess.run(["cpio", "--quiet", "-0", "-o", "-H", "newc", "--reproducible", "--owner=0:0"],
                        cwd=tree, env=_ENV, input=files, stdout=out, timeout=10, check=True)
-    subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "state.qcow2", "16M"],
-                   cwd=root, env=_ENV, stdin=subprocess.DEVNULL, timeout=10, check=True)
+    if stack_a:
+        from .vm_stack import create_disk
+        create_disk(root)
+    else:
+        subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "state.qcow2", "16M"],
+                       cwd=root, env=_ENV, stdin=subprocess.DEVNULL, timeout=10, check=True)
     return hashlib.sha256((root / "initrd").read_bytes()).hexdigest()
 
 
@@ -146,9 +159,11 @@ class _Lines:
 
 
 def _expect(lines: _Lines, phase: str, boot: str | None = None) -> str:
-    expected = "MODIFIED" if phase == "change" else "BASELINE"
+    expected = "MODIFIED" if phase in ("change", "repeat") else "BASELINE"
     while True:
         line = lines.read()
+        if line.startswith(b"STACK_ERROR"):
+            raise RuntimeError(f"Stack A failed at {phase}")
         if b"Kernel panic" in line:
             raise RuntimeError("Guest failed to start or exited unexpectedly")
         if line.startswith(b"VSAI "):
@@ -161,7 +176,8 @@ def _expect(lines: _Lines, phase: str, boot: str | None = None) -> str:
     return fields[2]
 
 
-def _exercise(process, console: socket.socket, inputs: tuple[bytes, bytes] | None = None) -> dict:
+def _exercise(process, console: socket.socket, inputs: tuple[bytes, bytes] | None = None,
+              *, stack_a: bool = False) -> dict:
     deadline = time.monotonic() + _TIMEOUT
     monitor = _Lines(process.stdout.fileno(), deadline)
     serial = _Lines(console.fileno(), deadline)
@@ -179,22 +195,26 @@ def _exercise(process, console: socket.socket, inputs: tuple[bytes, bytes] | Non
                     raise RuntimeError(f"VM control failed at {command}")
                 return reply["return"]
 
-    def snapshot(action):
+    def snapshot(action, name="baseline"):
         qmp("stop")
         if qmp("query-status")["running"]:
             raise RuntimeError("VM did not pause")
-        if qmp("human-monitor-command", **{"command-line": f"{action} baseline"}):
+        if qmp("human-monitor-command", **{"command-line": f"{action} {name}"}):
             raise RuntimeError(f"Snapshot operation failed at {action}")
         qmp("cont")
 
     reviews = []
+    workflow = []
 
     def observe(phase, boot=None):
         started = time.monotonic()
         if phase != "ready":
             console.sendall(phase.encode() + b"\n")
         identity = _expect(serial, phase, boot)
-        if inputs:
+        if stack_a:
+            from .vm_stack import check_response
+            workflow.append(check_response(serial.read(), phase, workflow))
+        elif inputs:
             from .vm_review import check_response
             result = check_response(serial.read(), phase, inputs)
             reviews.append(dict(phase=phase, **result, elapsed_seconds=round(time.monotonic() - started, 3)))
@@ -203,20 +223,28 @@ def _exercise(process, console: socket.socket, inputs: tuple[bytes, bytes] | Non
     qmp("qmp_capabilities")
     boot = observe("ready")
     snapshot("savevm")
-    for damage in (("change", "document") if inputs else ("change",)):
-        observe(damage, boot)
+    phases = ("change", "repeat") if stack_a else (("change", "document") if inputs else ("change",))
+    for phase in phases:
+        observe(phase, boot)
+        if stack_a:
+            snapshot("savevm", phase)
         snapshot("loadvm")
         observe("verify", boot)
+        if stack_a and phase == "change":
+            snapshot("savevm", "restored")
     qmp("quit")
     if process.wait(timeout=5):
         raise RuntimeError("VM did not exit cleanly")
     return {"qemu": ".".join(str(version[k]) for k in ("major", "minor", "micro")),
             "acceleration": "tcg", "guest_interfaces": ["lo"], "same_boot": True,
-            "memory_and_disk": ["BASELINE", "MODIFIED", "BASELINE"],
+            "memory_and_disk": ["BASELINE", "MODIFIED", "BASELINE"] + (["MODIFIED", "BASELINE"] if stack_a else []),
+            **({"workflow": workflow} if stack_a else {}),
             **({"reviews": reviews} if inputs else {})}
 
 
-def check_vm(kernel: Path, expected_sha256: str, *, review: bool = False) -> dict:
+def check_vm(kernel: Path, expected_sha256: str, *, review: bool = False, stack_a: bool = False) -> dict:
+    if stack_a and review:
+        raise ValueError("Choose either Stack A or report review")
     start = time.monotonic()
     inputs = None
     if review:
@@ -224,7 +252,7 @@ def check_vm(kernel: Path, expected_sha256: str, *, review: bool = False) -> dic
         inputs = fixture()
     with tempfile.TemporaryDirectory(prefix="vsai-vm-") as tmp:
         root = Path(tmp)
-        initrd_sha256 = _prepare(root, kernel, expected_sha256, inputs)
+        initrd_sha256 = _prepare(root, kernel, expected_sha256, inputs, stack_a=stack_a)
         # Only an anonymous local socket pair, without a listening port or filesystem path.
         host, guest = socket.socketpair(socket.AF_UNIX)
         with host, guest, subprocess.Popen(
@@ -233,16 +261,20 @@ def check_vm(kernel: Path, expected_sha256: str, *, review: bool = False) -> dic
         ) as process:
             guest.close()
             try:
-                result = _exercise(process, host, inputs)
+                result = _exercise(process, host, inputs, stack_a=stack_a)
             finally:
                 if process.poll() is None:
                     process.kill()
         # Read the active disk after shutdown, independently of guest RAM and console output.
-        subprocess.run(["qemu-img", "dd", "-f", "qcow2", "if=state.qcow2", "of=sector",
-                        "bs=512", "count=9" if inputs else "count=1"], cwd=root, env=_ENV, stdin=subprocess.DEVNULL,
-                       stdout=subprocess.DEVNULL, timeout=10, check=True)
-        if (root / "sector").read_bytes() != b"BASELINE" + bytes(504) + (inputs[0] if inputs else b""):
-            raise RuntimeError("The active disk did not return to its initial state")
+        if stack_a:
+            from .vm_stack import inspect_disk
+            inspect_disk(root, result["workflow"])
+        else:
+            subprocess.run(["qemu-img", "dd", "-f", "qcow2", "if=state.qcow2", "of=sector",
+                            "bs=512", "count=9" if inputs else "count=1"], cwd=root, env=_ENV, stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, timeout=10, check=True)
+            if (root / "sector").read_bytes() != b"BASELINE" + bytes(504) + (inputs[0] if inputs else b""):
+                raise RuntimeError("The active disk did not return to its initial state")
     return dict(result, disk_checked_after_shutdown=True,
                 kernel_sha256=expected_sha256, initrd_sha256=initrd_sha256,
                 elapsed_seconds=round(time.monotonic() - start, 2))
@@ -252,11 +284,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernel", type=Path, required=True)
     parser.add_argument("--sha256", required=True)
-    parser.add_argument("--review", action="store_true", help="Check a synthetic report with the dashboard reader")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--review", action="store_true", help="Check a synthetic report with the dashboard reader")
+    mode.add_argument("--stack-a", action="store_true", help="Run and restore a normal Stack A edit twice")
     args = parser.parse_args()
     start = time.monotonic()
     try:
-        print(json.dumps(check_vm(args.kernel, args.sha256, review=args.review), indent=2, ensure_ascii=False))
+        result = check_vm(args.kernel, args.sha256, review=args.review, stack_a=args.stack_a)
+        print(json.dumps(result, indent=2, ensure_ascii=False))
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError, KeyError, ImportError) as exc:
         print(f"VM check incomplete after {time.monotonic()-start:.2f}s: {exc}", file=sys.stderr)
         return 1
