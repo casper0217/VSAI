@@ -8,7 +8,7 @@
 
 ## 2026-12-19 · 로컬 브라우저 관측 범위
 
-[수집기](vsai/web/collectors.py)는 콘솔·페이지 리스너 등록 실패와 수집 한도로 생략한 화면 수를 기록한다. [관측 범위](vsai/web/browser_coverage.py)는 폼 식별자가 남은 시점과 저장소별로 비어 있음·항목 있음·접근 불가·미기록인 시점 수를 계산한다. [검산](vsai/web/report_evidence.py)은 이 집계와 저장된 화면별 항목 수, 새 보고서의 관측 범위 문단을 대조한다. 업무 판정과 관측 완전성을 구분한다. 이전 형식에서 측정하지 않은 수치를 추정하지 않는다.
+[수집기](vsai/web/collectors.py)는 콘솔·페이지 리스너 등록 실패와 수집 한도로 생략한 화면 수를 기록한다. [관측 범위](vsai/web/browser_coverage.py)는 저장소별로 비어 있음·항목 있음·접근 불가·미기록인 시점 수를 계산한다. 로컬과 VM은 [주 문서 집계](vsai/web/page_counts.py)로 폼·숨김 입력·스크립트 태그를 세고 브라우저가 현재 주소에 적용하는 쿠키의 속성을 집계한다. 두 채널 중 한쪽만 실패해도 다른 쪽은 유지한다. 이전 로컬 보고서의 폼 식별자 수집 여부를 실제 폼 개수로 환산하지 않는다. [검산](vsai/web/report_evidence.py)은 이 집계와 저장된 화면별 항목 수, 새 보고서의 관측 범위 문단을 대조한다. 업무 판정과 관측 완전성을 구분한다. 이전 형식에서 측정하지 않은 수치를 추정하지 않는다.
 
 [스택 목록](vsai/arena/environments/stack_contracts.py)에서 B·C는 `DEFINITION_ONLY`다. [Stack A 실행기](vsai/arena/environments/stack_a/common_runtime.py)는 임시 디렉터리를 만들기 전에 프런트엔드·백엔드·DB 조합과 스택 ID를 모두 확인한다. D의 평가 전용 제한은 유지한다.
 
