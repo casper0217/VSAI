@@ -22,7 +22,6 @@ import httpx
 from vsai.arena.environments.stack_a.blueprint import build_default_stack_a_blueprint
 from vsai.arena.environments.stack_a.common_runtime import (
     evaluate_domain_verification_gate,
-    format_browser_health,
 )
 from vsai.arena.environments.stack_a.database import SYNTHETIC_USERS
 from vsai.arena.environments.stack_a.lifecycle import DEFAULT_STACK_A_FRONTEND_DIST, StackALifecycleManager
@@ -30,6 +29,7 @@ from vsai.arena.environments.stack_a.workflow_status import (
     EXPECTED, LABELS, STATES, assess_updates, read_status, update_failures,
 )
 from vsai.arena.environments.stack_contracts import DEFAULT_V43_STACK_CATALOG
+from vsai.web import browser_coverage
 from vsai.web.collectors import HttpxObservationCollector, PlaywrightObservationCollector
 from vsai.web.observation_export import write_protected_run
 from vsai.web.report_run import DEFAULT_RUNS_ROOT, LOCAL_REPORT, ReportRun, load_run_result, record_run, utc_now
@@ -461,10 +461,8 @@ def _run_playwright_react_spa_workflow(
         "browser_api": bundle.browser_api.model_dump() if bundle.browser_api is not None else None,
         "application_states_count": len(bundle.application_states),
         "visited_routes": sorted({s.route_path for s in bundle.application_states}),
-        "storage_counts_by_snapshot": [
-            state.storage_counts.model_dump() if state.storage_counts is not None else None
-            for state in bundle.application_states
-        ],
+        "storage_counts_by_snapshot": browser_coverage.storage_snapshots(bundle),
+        "browser_coverage": browser_coverage.coverage(bundle),
     }, bundle
 
 
@@ -702,6 +700,7 @@ def _execute_normal_pilot(run: ReportRun, seed: int, alt_seed: int) -> dict[str,
 
     manifest = {
         **run.manifest(result["generated_at_utc"]),
+        "browser_coverage": browser_coverage.FORMAT,
         "stack_id": stack_a.stack_id,
         "blueprint_id": blueprint.blueprint_id,
         "seed": seed,
@@ -739,8 +738,9 @@ def _execute_normal_pilot(run: ReportRun, seed: int, alt_seed: int) -> dict[str,
         f"- **브라우저 요청 추적:** {pw_bundle.browser_api.describe() if pw_bundle.browser_api else '미측정'}",
         f"- **브라우저 업무 API 응답:** 4xx {cs['browser_business_api_4xx_count']}건, "
         f"5xx {cs['browser_business_api_5xx_count']}건",
-        f"- **브라우저 콘솔과 페이지:** {format_browser_health(pw_summary.get('browser_health'))}",
         f"  - 상태 추적(전용 배지 vs SQLite): 생성 `{pw_summary['status_trace']['after_create_ui']}`/`{pw_summary['status_trace']['after_create_sqlite']}` → 미변경 새로고침 `{pw_summary['status_trace']['unchanged_reload_ui']}`/`{pw_summary['status_trace']['unchanged_reload_sqlite']}` → 변경 후 새로고침 `{pw_summary['status_trace']['after_update_reload_ui']}`/`{pw_summary['status_trace']['after_update_reload_sqlite']}`",
+        "",
+        browser_coverage.markdown(pw_summary),
         "",
         "### 업무 상태 변경과 SQLite 대조",
         "",
@@ -780,6 +780,7 @@ def main() -> int:
         "business_passed": result["normal_business_completeness"]["overall_passed"],
         "failed_gates": result["verification_gate"]["failed_gates"],
         "work_item_updates": result["normal_business_completeness"].get("work_item_updates"),
+        "browser_coverage": result["normal_business_completeness"]["playwright_react_spa"]["browser_coverage"],
         "browser_api": result["normal_business_completeness"].get("playwright_react_spa", {}).get("browser_api"),
         "all_bundles_protected": result["data_contract_consistency"]["all_bundles_protected"],
         "reset_reproducible": result["reset_reproducibility"]["reset_matches_initial_deterministically"],

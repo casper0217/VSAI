@@ -54,7 +54,7 @@ class StackProfileSpec(BaseModel):
     backend_framework: Literal["fastapi", "express"]
     database_engine: Literal["sqlite"] = "sqlite"
     usage_scope: StackUsageScope = "dev_and_train"
-    implementation_status: Literal["DESIGNED_V43", "IMPLEMENTED", "VERIFIED"] = "DESIGNED_V43"
+    implementation_status: Literal["DESIGNED_V43", "DEFINITION_ONLY", "IMPLEMENTED", "VERIFIED"] = "DESIGNED_V43"
 
     @model_validator(mode="after")
     def _enforce_stack_combo_and_stack_d_isolation(self) -> StackProfileSpec:
@@ -222,14 +222,14 @@ DEFAULT_V43_STACK_CATALOG: tuple[StackProfileSpec, ...] = (
         frontend_framework="vue",
         backend_framework="fastapi",
         usage_scope="dev_and_train",
-        implementation_status="IMPLEMENTED",
+        implementation_status="DEFINITION_ONLY",
     ),
     StackProfileSpec(
         stack_id="stack_c_react_express_sqlite",
         frontend_framework="react_ts",
         backend_framework="express",
         usage_scope="dev_and_train",
-        implementation_status="IMPLEMENTED",
+        implementation_status="DEFINITION_ONLY",
     ),
     StackProfileSpec(
         stack_id="stack_d_vue_express_sqlite_eval_only",

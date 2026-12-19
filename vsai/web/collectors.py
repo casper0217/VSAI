@@ -464,7 +464,7 @@ class PlaywrightObservationCollector(ObservationCollectorAdapter):
         entry_url: str,
         max_steps: int = 20,
     ) -> NormalizedObservationBundle:
-        from playwright.sync_api import sync_playwright
+        from playwright.sync_api import Error as PlaywrightError, sync_playwright
 
         events: list[NormalizedNetworkEvent] = []
         app_states: list[NormalizedApplicationState] = []
@@ -480,8 +480,14 @@ class PlaywrightObservationCollector(ObservationCollectorAdapter):
             page = context.new_page()
             health = _BrowserHealthCounter()
             api = _BrowserApiCounter(entry_url)
-            page.on("console", health.on_console)
-            page.on("pageerror", health.on_page_error)
+            health_unavailable = False
+            skipped_snapshots = 0
+            try:
+                page.on("console", health.on_console)
+                page.on("pageerror", health.on_page_error)
+            except PlaywrightError:
+                # A partial listener set cannot establish zero. Workflow errors still propagate.
+                health_unavailable = True
 
             def _on_request(req: Any) -> None:
                 req_start_ts[id(req)] = time.perf_counter()
@@ -658,18 +664,22 @@ class PlaywrightObservationCollector(ObservationCollectorAdapter):
                     )
                 )
 
-            if self._workflow_fn is not None:
-                def _bounded_snapshot(step_label: str, auth_state: AuthSessionState, basis: str) -> None:
-                    if len(app_states) < max_steps:
-                        _snapshot_state(step_label, auth_state, basis)
+            def _bounded_snapshot(step_label: str, auth_state: AuthSessionState, basis: str) -> None:
+                nonlocal skipped_snapshots
+                if len(app_states) < max_steps:
+                    _snapshot_state(step_label, auth_state, basis)
+                else:
+                    skipped_snapshots += 1
 
+            if self._workflow_fn is not None:
                 self._workflow_fn(page, entry_url, _bounded_snapshot)
             else:
                 page.goto(entry_url, wait_until="networkidle")
-                _snapshot_state("initial_load", "unknown", "entry_navigation_complete")
+                _bounded_snapshot("initial_load", "unknown", "entry_navigation_complete")
 
             # Freeze before teardown so closing a page cannot turn pending work into a network failure.
             api_counts = api.snapshot()
+            health_counts = None if health_unavailable else health.snapshot()
             page.remove_listener("request", _on_request)
             page.remove_listener("response", _on_response)
             context.close()
@@ -683,7 +693,9 @@ class PlaywrightObservationCollector(ObservationCollectorAdapter):
             collected_at_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             network_events=tuple(events),
             application_states=tuple(app_states),
-            browser_health=health.snapshot(),
+            browser_health=health_counts,
+            browser_health_unavailable=health_unavailable,
+            skipped_snapshots=skipped_snapshots,
             browser_api=api_counts,
             unmeasured_cost_notes=("browser_gpu_and_chromium_subprocess_rss_not_included_in_python_rusage",),
         )

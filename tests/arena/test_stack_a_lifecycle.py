@@ -315,3 +315,25 @@ def test_p1_2_stack_d_strict_allowlist_and_request_id_audit_breakdown() -> None:
     assert s["sqlite_healthcheck_audit_events_count"] == 1
     assert s["sqlite_business_audit_events_count"] == 1
     assert corr["privacy_audit_passed"] is True
+
+
+@pytest.mark.fast
+def test_current_catalog_and_stack_a_runtime_agree_before_resource_allocation(monkeypatch):
+    profiles = {s.stack_id: s for s in DEFAULT_V43_STACK_CATALOG}
+    assert {key for key, s in profiles.items() if s.implementation_status in ("IMPLEMENTED", "VERIFIED")} == {
+        "stack_a_react_ts_fastapi_sqlite"}
+    assert {key for key, s in profiles.items() if s.implementation_status == "DEFINITION_ONLY"} == {
+        "stack_b_vue_fastapi_sqlite", "stack_c_react_express_sqlite"}
+    monkeypatch.setattr(tempfile, "mkdtemp", lambda **kwargs: pytest.fail("unexpected allocation"))
+    manager = StackALifecycleManager(purpose="dev")
+    bp = build_default_stack_a_blueprint()
+    for stack in profiles.values():
+        if stack.implementation_status == "DEFINITION_ONLY":
+            with pytest.raises(ValueError, match="Stack A runtime"):
+                manager.boot(bp, stack, 4301)
+    with pytest.raises(PermissionError):
+        manager.boot(bp, profiles["stack_d_vue_express_sqlite_eval_only"], 4301)
+    # Even a validated profile must use the matching runtime for an allowed evaluation.
+    with pytest.raises(ValueError, match="Stack A runtime"):
+        StackALifecycleManager(purpose="final_generalization_eval").boot(
+            bp, profiles["stack_d_vue_express_sqlite_eval_only"], 4301)

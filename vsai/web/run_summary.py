@@ -13,6 +13,7 @@ from typing import Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from vsai.web import browser_coverage
 from vsai.web.observation_model import BrowserApiCounts
 from vsai.web.report_evidence import ReportEvidenceError
 from vsai.web.report_run import HAR_REPORT, LOCAL_REPORT, VM_REPORT, ReportFormat, load_report_with_digest
@@ -167,14 +168,11 @@ def _facts(layout: ReportFormat, result: dict) -> tuple[str, int]:
         facts += " " + BrowserApiCounts.model_validate(browser["browser_api"]).describe() + "입니다."
     elif browser:
         facts += " 브라우저의 응답 전 실패는 측정하지 않았습니다. 전체 요청의 성공 여부는 확인할 수 없습니다."
-    health = browser.get("browser_health")
-    if health is not None:
+    if "playwright_react_spa" in business:
         if "browser_business_api_4xx_count" in data:
             facts += (f" 브라우저 업무 API 응답은 4xx {_count(data, 'browser_business_api_4xx_count')}건, "
                       f"5xx {_count(data, 'browser_business_api_5xx_count')}건입니다.")
-        facts += (f" 브라우저에서 콘솔 경고 {_count(health, 'console_warnings')}건, "
-                  f"콘솔 오류 {_count(health, 'console_errors')}건, "
-                  f"미처리 예외 {_count(health, 'uncaught_page_errors')}건이 기록됐습니다.")
+        facts += " " + " ".join(browser_coverage.describe(browser))
     return facts, observed
 
 

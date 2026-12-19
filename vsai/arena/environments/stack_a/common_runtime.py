@@ -868,11 +868,11 @@ class SharedStackALifecycleManager(EnvironmentLifecycleManager):
         seed: int,
     ) -> EnvironmentRuntimeHandle:
         assert_stack_allowed_for_purpose(stack, self.purpose)
-        if stack.backend_framework != "fastapi" or stack.database_engine != "sqlite":
-            raise ValueError(
-                f"SharedFastApiSqliteLifecycleManager requires fastapi+sqlite backend, "
-                f"got {stack.stack_id} ({stack.backend_framework}+{stack.database_engine})"
-            )
+        # A shared backend does not make a Vue profile a React execution.
+        if (stack.stack_id != "stack_a_react_ts_fastapi_sqlite"
+                or stack.frontend_framework != self.frontend_adapter.frontend_framework
+                or stack.backend_framework != "fastapi" or stack.database_engine != "sqlite"):
+            raise ValueError("Stack A runtime requires the React, FastAPI and SQLite profile")
 
         instance_id = f"{self.instance_prefix}-{uuid.uuid4().hex[:8]}"
         tmp_dir = Path(tempfile.mkdtemp(prefix=f"vsai_{instance_id}_"))

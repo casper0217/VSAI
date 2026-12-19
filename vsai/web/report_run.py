@@ -134,7 +134,7 @@ def _checked_result(directory: Path, layout: ReportFormat, run_id: str) -> tuple
         digests[name] = hashlib.sha256(data).hexdigest()
         if name != layout.markdown:
             documents[name] = _parse(data, as_list=name == "sanitized_observation_bundles.json")
-        elif layout == VM_REPORT:
+        elif layout in (LOCAL_REPORT, VM_REPORT):
             documents[name] = data
     manifest = documents["manifest.json"]
     if (manifest.get("run_id") != run_id or manifest.get("kind") != layout.kind
@@ -150,7 +150,7 @@ def _checked_result(directory: Path, layout: ReportFormat, run_id: str) -> tuple
             verify_har(result, manifest, documents["normalized_bundle.json"])
         elif layout == LOCAL_REPORT:
             verify_local(result, documents["sanitized_observation_bundles.json"],
-                         documents["sanitized_audit_correlation.json"])
+                         documents["sanitized_audit_correlation.json"], manifest, documents[layout.markdown])
         elif layout == VM_REPORT:
             from vsai.web.vm_report import verify_saved
             verify_saved(manifest, result, documents["vm_evidence.json"], digests["vm_evidence.json"],

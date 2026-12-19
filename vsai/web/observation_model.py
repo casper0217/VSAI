@@ -459,13 +459,28 @@ class NormalizedObservationBundle(BaseModel):
     network_events: tuple[NormalizedNetworkEvent, ...] = ()
     application_states: tuple[NormalizedApplicationState, ...] = ()
     browser_health: BrowserHealthCounts | None = None
+    browser_health_unavailable: bool = Field(default=False, strict=True)
+    skipped_snapshots: int | None = Field(default=None, ge=0, strict=True)
     browser_api: BrowserApiCounts | None = None
     unmeasured_cost_notes: tuple[str, ...] = ()
+
+    @model_validator(mode="after")
+    def _browser_measurements(self) -> "NormalizedObservationBundle":
+        if self.browser_health_unavailable and self.browser_health is not None:
+            raise ValueError("Unavailable browser listeners cannot supply measured counts")
+        if self.collector_kind != "playwright_cdp" and (
+                self.browser_health is not None or self.browser_health_unavailable or self.skipped_snapshots is not None):
+            raise ValueError("Browser counters require browser observations")
+        return self
 
     @model_serializer(mode="wrap")
     def _omit_unmeasured_browser_fields(self, handler: Any) -> dict[str, Any]:
         # Old bundles must retain their hashes. An observed zero is meaningful.
         data = handler(self)
+        if not self.browser_health_unavailable:
+            data.pop("browser_health_unavailable", None)
+        if self.skipped_snapshots is None:
+            data.pop("skipped_snapshots", None)
         if self.browser_health is None:
             data.pop("browser_health", None)
         if self.browser_api is None:
