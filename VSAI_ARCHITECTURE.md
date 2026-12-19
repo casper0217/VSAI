@@ -8,7 +8,7 @@
 
 ## 2026-12-19 · 두 실행 경로의 경계
 
-- **Arena**　[VM 검사](vsai/arena/environments/vm_check.py)는 별도 실행하는 선택 도구다. 네트워크 카드와 공유 폴더 없이 Linux를 부팅해 메모리와 임시 디스크의 시험 값을 복원한다. [실행 조건과 한계](docs/arena-vm.md)에 따른다. `--review`로 실행하면 VM 안에서 [제품 저장본 조회](vsai/dashboard/results.py)를 실행하고 [호스트](vsai/arena/environments/vm_review.py)가 합성 입력과 출력의 일치 여부를 대조한다. `--stack-a`는 [게스트](vsai/arena/environments/vm_stack_guest.py)에서 기존 FastAPI와 SQLite를 함께 실행한다. [호스트](vsai/arena/environments/vm_stack.py)가 종료 후 디스크의 다섯 시점에서 저장값과 감사를 대조한다. 브라우저는 이 경로에 포함되지 않는다.
+- **Arena**　[VM 검사](vsai/arena/environments/vm_check.py)는 별도 실행하는 선택 도구다. 네트워크 카드와 공유 폴더 없이 Linux를 부팅해 메모리와 임시 디스크의 시험 값을 복원한다. [실행 조건과 한계](docs/arena-vm.md)에 따른다. `--review`로 실행하면 VM 안에서 [제품 저장본 조회](vsai/dashboard/results.py)를 실행하고 [호스트](vsai/arena/environments/vm_review.py)가 합성 입력과 출력의 일치 여부를 대조한다. `--stack-a`는 [게스트](vsai/arena/environments/vm_stack_guest.py)에서 기존 FastAPI와 SQLite를 함께 실행한다. [호스트](vsai/arena/environments/vm_stack.py)가 종료 후 디스크의 다섯 시점에서 저장값과 감사를 대조한다. `--browser`는 같은 VM 안에서 [Playwright와 Chromium](vsai/arena/environments/vm_browser_guest.cjs)으로 기존 React 화면을 조작한다. [호스트 검증](vsai/arena/environments/vm_browser.py)은 화면 표시와 API 응답, 감사 기록을 대조한다.
 - **제품**　[라우터](vsai/core/skill_router.py)가 검색 후보와 선택 자료를 구분한다. [모델 호출부](vsai/core/llm_client.py)에서 요청을 구성한 시점까지 확인한다. [참고 자료 기록](vsai/core/report_references.py)을 문서와 저장본에서 대조한 뒤 대시보드에 표시한다. 모델 수신과 판단 기여는 추정하지 않는다.
 
 ## 1. 전체 프로젝트 통합 아키텍처 (제품 VSAI ↔ 연구 플랫폼 Arena)
