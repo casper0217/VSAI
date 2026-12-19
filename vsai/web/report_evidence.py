@@ -121,6 +121,7 @@ def verify_local(result: dict, raw: list, audit: dict) -> None:
     field_keys = ("audit_fields_matched_count", "audit_fields_mismatch_count", "audit_fields_unverified_count")
     _require(all((key in counts) == measured for key in field_keys))
     business = missing = health = actor_mismatches = unknown_actors = 0
+    business_5xx = browser_4xx = browser_5xx = 0
     for (bundle, event), row in zip(api, audit["sanitized_records"], strict=True):
         request, response = event.request, event.response
         rid = response.response_request_id or request.request_id
@@ -146,6 +147,11 @@ def verify_local(result: dict, raw: list, audit: dict) -> None:
             health += 1
             continue
         business += 1
+        status_class = response.final_status_code // 100
+        business_5xx += status_class == 5
+        if bundle.collector_kind == "playwright_cdp":
+            browser_4xx += status_class == 4
+            browser_5xx += status_class == 5
         if found:
             same_actor = request.actor_role_id == row["sqlite_audit_actor_role_id"]
             _require(row["actor_matches_sqlite_audit"] is same_actor)
@@ -184,7 +190,21 @@ def verify_local(result: dict, raw: list, audit: dict) -> None:
         event_passed = business > 0 and fields[True] == business
         _require(gates["audit_event_match_passed"] is event_passed)
         _require(("audit_event_mismatch_or_unverified" in gate["failed_gates"]) == (not event_passed))
+    status_counts = {
+        "business_api_5xx_count": business_5xx,
+        "browser_business_api_4xx_count": browser_4xx,
+        "browser_business_api_5xx_count": browser_5xx,
+    }
+    if "business_api_no_server_errors" in gates:
+        for key, expected in status_counts.items():
+            _require(_count(counts, key) == expected)
+        _require(gates["business_api_no_server_errors"] is (business_5xx == 0))
+        _require(("business_api_server_error" in gate["failed_gates"]) == (business_5xx > 0))
+    else:
+        # Older runs can be read without retroactively marking the check as performed.
+        _require(not status_counts.keys() & counts.keys())
     passed = all(gates.values())
+    _require(not (passed and business_5xx))
     if passed:
         _require(not actor_mismatches and not unknown_actors
                  and counts["bidirectional_completeness_passed"] is True

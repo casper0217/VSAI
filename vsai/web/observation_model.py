@@ -560,6 +560,7 @@ def correlate_observation_with_audit_events(
     non_target_count = 0
     healthcheck_observed_count = 0
     business_observed_count = 0
+    business_5xx = browser_4xx = browser_5xx = 0
     missing_req_id_count = 0
     observed_business_req_ids: list[str] = []
     sanitized_records: list[dict[str, Any]] = []
@@ -586,6 +587,11 @@ def correlate_observation_with_audit_events(
                 healthcheck_observed_count += 1
             else:
                 business_observed_count += 1
+                status = ev.response.final_status_code
+                business_5xx += 500 <= status < 600
+                if b.collector_kind == "playwright_cdp":
+                    browser_4xx += 400 <= status < 500
+                    browser_5xx += 500 <= status < 600
                 if not rid:
                     missing_req_id_count += 1
                 else:
@@ -688,6 +694,9 @@ def correlate_observation_with_audit_events(
         "non_target_static_or_page_events_count": non_target_count,
         "healthcheck_observed_events_count": healthcheck_observed_count,
         "business_api_observed_events_count": business_observed_count,
+        "business_api_5xx_count": business_5xx,
+        "browser_business_api_4xx_count": browser_4xx,
+        "browser_business_api_5xx_count": browser_5xx,
         "audit_fields_matched_count": fields_matched,
         "audit_fields_mismatch_count": fields_mismatched,
         "audit_fields_unverified_count": business_observed_count - fields_matched - fields_mismatched,

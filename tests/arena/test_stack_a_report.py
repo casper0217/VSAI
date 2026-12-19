@@ -7,12 +7,39 @@ from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import pytest
+from fastapi.exception_handlers import http_exception_handler
+from starlette.exceptions import HTTPException
+
+from vsai.arena.environments.stack_a import lifecycle
 from vsai.arena.environments.stack_a import v43_normal_pilot as pilot
 from vsai.web.report_run import LOCAL_REPORT, load_run_result
 from vsai.web.run_summary import SummaryConfig, summarize_run
 
 
-def test_stack_a_report_matches_live_sqlite(tmp_path, monkeypatch, capsys):
+def _with_session_outage(monkeypatch):
+    """Use the real middleware and SQLite writer even for the simulated outage."""
+    original_factory = lifecycle.create_stack_a_fastapi_app
+
+    def create_app(**kwargs):
+        app = original_factory(**kwargs)
+
+        @app.exception_handler(HTTPException)
+        async def unavailable(request, exc):
+            if (request.url.path == "/api/auth/me" and exc.status_code == 401
+                    and request.headers.get("sec-fetch-dest") == "empty"):
+                exc = HTTPException(status_code=503)
+            return await http_exception_handler(request, exc)
+
+        return app
+
+    monkeypatch.setattr(lifecycle, "create_stack_a_fastapi_app", create_app)
+
+
+@pytest.mark.parametrize("outage", [False, True], ids=["normal", "session-outage"])
+def test_stack_a_report_matches_live_sqlite(tmp_path, monkeypatch, capsys, outage):
+    if outage:
+        _with_session_outage(monkeypatch)
     # Read the live table independently before the first reset. Keep rows in memory only.
     original_reset = pilot.StackALifecycleManager.reset_state
     baseline = None
@@ -67,11 +94,20 @@ def test_stack_a_report_matches_live_sqlite(tmp_path, monkeypatch, capsys):
     counts = saved["data_contract_consistency"]["audit_correlation_summary"]
     assert counts["matched_business_request_ids_count"] == counts["audit_fields_matched_count"] == total
     assert counts["audit_fields_mismatch_count"] == counts["audit_fields_unverified_count"] == 0
-    assert saved["overall_passed"] is cli["overall_passed"] is True and exit_code == 0
+    assert sum(n for (_, _, _, code, _), n in baseline.items() if 500 <= code < 600) == int(outage)
+    assert cli["business_passed"] is True
+    assert saved["overall_passed"] is cli["overall_passed"] is (not outage)
+    assert exit_code == int(outage)
+    assert cli["failed_gates"] == (["business_api_server_error"] if outage else [])
+    assert counts["business_api_5xx_count"] == counts["browser_business_api_5xx_count"] == int(outage)
+    assert counts["browser_business_api_4xx_count"] == int(not outage)
+    assert f"**업무 API 5xx:** {int(outage)}건" in (folder / LOCAL_REPORT.markdown).read_text()
     assert saved["temp_dir_cleaned_after_stop"] and not saved["health_after_stop"]
     summary = summarize_run(folder, SummaryConfig(provider="offline"))
     assert summary.attempts == 0 and summary.cost_usd == 0
     assert f"업무 요청 {total}건" in summary.facts and f"대조는 일치 {total}건" in summary.facts
-    assert "종합 검사 결과는 통과" in summary.facts
+    assert ("종합 검사 결과는 실패" if outage else "종합 검사 결과는 통과") in summary.facts
+    assert f"업무 API 5xx {int(outage)}건" in summary.facts
     health = next(b["browser_health"] for b in bundles if b["collector_kind"] == "playwright_cdp")
-    assert f"콘솔 오류 {health['console_errors']}건" in summary.facts
+    assert health["console_errors"] == 1 and health["uncaught_page_errors"] == 0
+    assert "콘솔 오류 1건" in summary.facts

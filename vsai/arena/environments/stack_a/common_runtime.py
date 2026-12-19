@@ -430,6 +430,7 @@ def evaluate_domain_verification_gate(
     domain_summary: dict[str, Any],
     *,
     require_audit_event_match: bool = False,
+    require_no_server_errors: bool = False,
     expected_http_keys: tuple[str, ...] | None = None,
     expected_spa_keys: tuple[str, ...] | None = None,
     expected_trace_keys: tuple[str, ...] | None = None,
@@ -665,6 +666,15 @@ def evaluate_domain_verification_gate(
         gates["audit_event_match_passed"] = event_match
         if not event_match:
             failed_gates.append("audit_event_mismatch_or_unverified")
+    # An accurate audit can faithfully record an outage. Check the outcome separately.
+    if require_no_server_errors or "business_api_5xx_count" in corr:
+        server_errors = corr.get("business_api_5xx_count")
+        valid = type(server_errors) is int and 0 <= server_errors <= biz_obs
+        gates["business_api_no_server_errors"] = valid and server_errors == 0
+        if not valid:
+            failed_gates.append("business_api_server_error_count_invalid")
+        elif server_errors:
+            failed_gates.append("business_api_server_error")
     if expected_status_trace is not None:
         gates["business_status_trace_matches"] = not trace_failures
     return {

@@ -28,13 +28,13 @@ def local_artifacts():
         correlate_observation_with_audit_events,
     )
 
-    def make(run, *, matched=False, audit_status=200):
+    def make(run, *, matched=False, audit_status=200, observed_status=200):
         url = "http://127.0.0.1/api/items"
         event = NormalizedNetworkEvent(
             event_id="evt", collector_kind="httpx_client",
             request=NormalizedHttpRequest(method="GET", raw_url=url, canonical_path="/api/items",
                                           request_id="id-a" if matched else None),
-            response=NormalizedHttpResponse(first_status_code=200, final_status_code=200, final_url=url),
+            response=NormalizedHttpResponse(first_status_code=observed_status, final_status_code=observed_status, final_url=url),
         )
         bundle = NormalizedObservationBundle(
             bundle_id="bundle", target_app_id="synthetic", collector_kind="httpx_client",
@@ -42,20 +42,25 @@ def local_artifacts():
         )
         rows = [{"request_id": "id-a", "path": "/api/items", "actor_role_id": "anonymous",
                  "method": "GET", "status_code": audit_status}] if matched else []
-        passed = matched and audit_status == 200
+        audit_ok = matched and audit_status == observed_status
+        server_ok = not (500 <= observed_status < 600)
+        passed = audit_ok and server_ok
         audit = correlate_observation_with_audit_events([bundle], rows)
         gates = {
             "required_business_checks_passed": True, "playwright_status_trace_non_empty": True,
             "observation_bundle_protection_passed": True, "audit_correlation_privacy_passed": True,
             "request_id_integrity_passed": matched, "bidirectional_observation_completeness_passed": matched,
             "request_id_no_duplicates_both_sides": True, "observed_actor_accuracy_passed": matched,
-            "reset_and_runtime_metadata_consistent": True, "audit_event_match_passed": passed,
+            "reset_and_runtime_metadata_consistent": True, "audit_event_match_passed": audit_ok,
+            "business_api_no_server_errors": server_ok,
         }
         failures = [] if matched else ["request_id_missing_or_unmatched_or_empty",
                                        "bidirectional_observation_completeness_failed",
                                        "observed_actor_accuracy_failed"]
-        if not passed:
+        if not audit_ok:
             failures.append("audit_event_mismatch_or_unverified")
+        if not server_ok:
+            failures.append("business_api_server_error")
         result = {
             "run_id": run.run_id, "overall_passed": passed,
             "verification_gate": {
