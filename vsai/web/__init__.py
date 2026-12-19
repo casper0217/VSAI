@@ -32,6 +32,7 @@ from vsai.web.har_importer import (
 )
 from vsai.web.report_run import load_run_result
 from vsai.web.observation_model import (
+    BrowserApiCounts,
     BrowserHealthCounts,
     BrowserStorageCounts,
     CookieSecurityFlags,
@@ -52,6 +53,7 @@ from vsai.web.observation_model import (
 __all__ = [
     "ASMDiffScanner",
     "ArmStats",
+    "BrowserApiCounts",
     "BrowserHealthCounts",
     "BrowserStorageCounts",
     "CookieSecurityFlags",

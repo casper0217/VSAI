@@ -17,6 +17,7 @@ import hashlib
 import json
 import uuid
 from datetime import datetime, timedelta, timezone
+from http import HTTPStatus
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
@@ -131,6 +132,11 @@ def _infer_initiator(entry: dict[str, Any], req_headers: dict[str, str], resp_ct
     if "text/html" in resp_ctype.lower():
         return "navigation"
     return "unknown"
+
+
+def _http_status_or_unknown(value: Any) -> int:
+    """Keep the importer's zero sentinel for missing or invalid response status."""
+    return value if type(value) is int and 100 <= value <= 599 else 0
 
 
 class HarObservationCollector(ObservationCollectorAdapter):
@@ -281,12 +287,9 @@ class HarObservationCollector(ObservationCollectorAdapter):
             resp_headers, set_cookie_vals = _headers_list_to_dict_and_set_cookies(resp_obj.get("headers"))
 
             # 불완전 응답 상태 코드 처리
-            raw_status = resp_obj.get("status")
+            status_code = _http_status_or_unknown(resp_obj.get("status"))
             entry_gaps: list[str] = []
-            if isinstance(raw_status, int) and 100 <= raw_status <= 599:
-                status_code = raw_status
-            else:
-                status_code = 0
+            if not status_code:
                 missing_status_count += 1
                 entry_gaps.append("missing_or_invalid_status_code")
 
@@ -687,6 +690,11 @@ def build_synthetic_har_from_stack_run(
             step_ms += 150
             req = ev.get("request") or {}
             resp = ev.get("response") or {}
+            status = _http_status_or_unknown(resp.get("final_status_code"))
+            try:
+                phrase = HTTPStatus(status).phrase
+            except ValueError:
+                phrase = ""
             cpath = str(req.get("canonical_path") or "/")
             ev_initiator = str(ev.get("initiator") or "unknown")
             # P1-1: 실제 관측된 Referer/내비게이션만 observed로 유지하고, 경로 추정 매핑은 synthetic_preassigned로 분리
@@ -733,7 +741,7 @@ def build_synthetic_har_from_stack_run(
 
             # 인증 응답에는 비민감 합성 주체 JSON만 재구성해 HAR 주체 추적을 재현
             resp_text: str | None = None
-            if cpath.endswith(("/auth/login", "/auth/me")) and int(resp.get("final_status_code") or 0) == 200:
+            if cpath.endswith(("/auth/login", "/auth/me")) and status == 200:
                 actor = str(req.get("actor_role_id") or "anonymous")
                 if actor not in ("anonymous", "UNKNOWN"):
                     resp_text = json.dumps({"authenticated": True, "user": {"role_id": actor}}, ensure_ascii=False)
@@ -741,7 +749,7 @@ def build_synthetic_har_from_stack_run(
                 resp_text = json.dumps(
                     {
                         "synthetic_resource_ids": list(resp.get("observed_resource_ids") or []),
-                        "status_code": resp.get("final_status_code"),
+                        "status_code": status,
                     },
                     ensure_ascii=False,
                 )
@@ -772,8 +780,8 @@ def build_synthetic_har_from_stack_run(
                     **({"postData": post_data} if post_data else {}),
                 },
                 "response": {
-                    "status": int(resp.get("final_status_code") or 200),
-                    "statusText": "OK",
+                    "status": status,
+                    "statusText": phrase,
                     "httpVersion": "HTTP/1.1",
                     "headers": resp_headers,
                     "cookies": [],
@@ -1011,6 +1019,7 @@ def _render_workflow_report(
         "## 1. 관측 사실 (Observed Facts — 추측 배제)",
         f"- **대상 앱 / 번들 해시:** `{observed_facts['target_app_id']}` / `{observed_facts['bundle_sha256'][:16]}...` (`collector_kind={observed_facts['collector_kind']}`)",
         f"- **관측 건수:** 전체 네트워크 이벤트 `{observed_facts['total_network_events']}`건 (업무 API `{observed_facts['business_api_events_count']}`건) · 실제 고유 관측 화면 `{observed_facts['screens_observed_count']}`개(`{observed_facts['unique_observed_screen_paths']}`, `UNKNOWN` 미포함) · 실제 화면 연결 이벤트 `{observed_facts['observed_screen_linked_events_count']}`건 · `UNKNOWN` 화면 이벤트 `{observed_facts['unknown_screen_events_count']}`건 · 업무 API 화면 연결 `{observed_facts['business_api_screen_link_ratio']}`",
+        f"- **응답 상태 미확인:** {comp['missing_status_count']}건 (상태 코드 0으로 집계)",
         f"- **HTTP 상태 코드 분포:** `{observed_facts['status_code_distribution']}`",
         f"- **관측 주체 분포:** `{observed_facts['observed_actor_distribution']}`",
         "",

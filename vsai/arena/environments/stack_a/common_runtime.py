@@ -25,7 +25,9 @@ import uvicorn
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
+
+from vsai.web.observation_model import BrowserApiCounts
 
 from vsai.arena.environments.stack_contracts import (
     DatabaseAdapter,
@@ -431,6 +433,7 @@ def evaluate_domain_verification_gate(
     *,
     require_audit_event_match: bool = False,
     require_no_server_errors: bool = False,
+    require_browser_api: bool = False,
     expected_http_keys: tuple[str, ...] | None = None,
     expected_spa_keys: tuple[str, ...] | None = None,
     expected_trace_keys: tuple[str, ...] | None = None,
@@ -675,6 +678,13 @@ def evaluate_domain_verification_gate(
             failed_gates.append("business_api_server_error_count_invalid")
         elif server_errors:
             failed_gates.append("business_api_server_error")
+    if require_browser_api or "browser_api" in nb:
+        try:
+            issues = BrowserApiCounts.model_validate(nb.get("browser_api")).failure_reasons()
+        except ValidationError:
+            issues = ["browser_api_counts_invalid"]
+        gates["browser_api_complete"] = not issues
+        failed_gates.extend(issues)
     if expected_status_trace is not None:
         gates["business_status_trace_matches"] = not trace_failures
     return {

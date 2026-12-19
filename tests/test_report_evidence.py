@@ -153,3 +153,30 @@ def test_inconsistent_positive_claim_is_rejected(tmp_path, local_artifacts, chan
             files["result.json"] = json.dumps(result)
             files["sanitized_audit_correlation.json"] = json.dumps(audit)
             publish_artifacts(run.directory, files)
+
+
+@pytest.mark.parametrize("raw, expected", [(None, 0), (0, 0), ("200", 0), (700, 0), (200, 200), (503, 503)])
+def test_synthetic_har_preserves_unknown_response_status(tmp_path, raw, expected):
+    from vsai.web.har_importer import build_synthetic_har_from_stack_run
+
+    response = {} if raw is None else {"final_status_code": raw}
+    event = {"request": {"method": "GET", "canonical_path": "/api/items"}, "response": response}
+    (tmp_path / "sanitized_observation_bundles.json").write_text(json.dumps({
+        "sample": [{"network_events": [event]}]
+    }))
+    har = build_synthetic_har_from_stack_run(tmp_path, group_label="sample",
+                                             inject_synthetic_redaction_probe_headers=False)
+    exported = har["log"]["entries"][0]["response"]
+    assert exported["status"] == expected
+    if expected != 200:
+        assert exported["statusText"] != "OK"
+    imported = HarObservationCollector(har_source=har).import_har_with_metadata(target_app_id="sample")
+    assert imported["completeness"]["missing_status_count"] == int(not expected)
+    folder = tmp_path / "saved"
+    generate_business_workflow_report(imported, output_dir=folder)
+    facts = summarize_run(folder, SummaryConfig()).facts
+    assert ("응답 상태를 확인할 수 없는 항목은 1건" in facts) == (not expected)
+    if not expected:
+        imported["completeness"]["missing_status_count"] = 0
+        with pytest.raises(ValueError, match="evidence"):
+            generate_business_workflow_report(imported)

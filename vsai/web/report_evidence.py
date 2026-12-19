@@ -80,6 +80,7 @@ def verify_har(result: dict, manifest: dict | None, raw: dict) -> None:
     _require(_count(counts, "parsed_events_count") == len(events) and truncated == total - processed)
     _require(_count(counts, "missing_request_id_count") ==
              sum(not (e.response.response_request_id or e.request.request_id) for e in events))
+    _require(_count(counts, "missing_status_count") == sum(e.response.final_status_code == 0 for e in events))
     grade = har_completeness_grade(counts)
     _require(counts["completeness_grade"] == grade and counts["is_complete"] is (grade == "complete"))
     rows = counts["skipped_malformed_entries"]
@@ -108,6 +109,14 @@ def verify_local(result: dict, raw: list, audit: dict) -> None:
     workflow = result.get("normal_business_completeness", {}).get("playwright_react_spa", {})
     _require(_same(workflow.get("browser_health"),
                    health_snapshot.model_dump(mode="json") if health_snapshot is not None else None))
+    _require(all(b.browser_api is None or b.collector_kind == "playwright_cdp" for b in bundles))
+    attempts = browser[0].browser_api if browser else None
+    _require(_same(workflow.get("browser_api"), attempts.model_dump() if attempts is not None else None))
+    if attempts is not None:
+        _require(attempts.responses == sum(
+            e.same_origin and e.request.canonical_path.startswith("/api/")
+            and e.request.canonical_path != "/api/health" for e in browser[0].network_events
+        ))
     counts = audit["summary"]
     _require(audit["privacy_audit_passed"] is True and audit["privacy_audit_issues"] == [])
     _require(contract["all_bundles_protected"] is True and contract["audit_correlation_privacy_passed"] is True)
@@ -175,6 +184,9 @@ def verify_local(result: dict, raw: list, audit: dict) -> None:
     }.items():
         _require(_count(counts, key) == value)
 
+    server_only = _count(counts, "sqlite_only_business_request_ids_count")
+    _require(_count(counts, "sqlite_unique_business_request_ids_count") == len(matched) + server_only)
+    _require(_count(counts, "observed_only_business_request_ids_count") == len(seen - matched))
     gate = result["verification_gate"]
     gates = gate["gates"]
     _require(isinstance(gates, dict) and all(type(v) is bool for v in gates.values()))
@@ -184,6 +196,8 @@ def verify_local(result: dict, raw: list, audit: dict) -> None:
               "request_id_no_duplicates_both_sides", "observed_actor_accuracy_passed",
               "reset_and_runtime_metadata_consistent"} <= gates.keys())
     _require(gates["request_id_integrity_passed"] is (bool(seen) and not missing and seen == matched))
+    if server_only:
+        _require(gates["bidirectional_observation_completeness_passed"] is False)
     if measured:
         for key, value in zip(field_keys, (True, False, None), strict=True):
             _require(_count(counts, key) == fields[value])
@@ -203,6 +217,11 @@ def verify_local(result: dict, raw: list, audit: dict) -> None:
     else:
         # Older runs can be read without retroactively marking the check as performed.
         _require(not status_counts.keys() & counts.keys())
+    _require(("browser_api_complete" in gates) == (attempts is not None))
+    expected = attempts.failure_reasons() if attempts is not None else []
+    _require([reason for reason in gate["failed_gates"] if reason.startswith("browser_api_")] == expected)
+    if attempts is not None:
+        _require(gates["browser_api_complete"] is (not expected))
     passed = all(gates.values())
     _require(not (passed and business_5xx))
     if passed:

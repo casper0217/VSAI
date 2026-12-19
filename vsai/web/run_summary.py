@@ -12,6 +12,7 @@ from typing import Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from vsai.web.observation_model import BrowserApiCounts
 from vsai.web.report_evidence import ReportEvidenceError
 from vsai.web.report_run import HAR_REPORT, LOCAL_REPORT, ReportFormat, load_report
 from vsai.web.summary_usage import OUTPUT_LIMIT, SummaryBudget, UsageTotals, reserve, settle
@@ -85,6 +86,9 @@ def _facts(layout: ReportFormat, result: dict) -> tuple[str, int]:
             return "HAR에 기록된 항목이 없습니다.", 0
         facts = (f"HAR 기록 {total}건 중 {parsed}건을 읽었습니다. 형식 오류로 {skipped}건을 건너뛰었고 "
                  f"처리 한도로 {truncated}건이 제외됐습니다. 읽은 기록 중 요청 ID가 없는 항목은 {missing}건입니다.")
+        unknown = _count(data, "missing_status_count")
+        if unknown:
+            facts += f" 읽은 기록 중 응답 상태를 확인할 수 없는 항목은 {unknown}건입니다."
         return facts, parsed
     data = result["data_contract_consistency"]["audit_correlation_summary"]
     observed = _count(data, "business_api_observed_events_count")
@@ -98,13 +102,18 @@ def _facts(layout: ReportFormat, result: dict) -> tuple[str, int]:
         detail = (f"메서드·경로·응답 상태 대조는 일치 {_count(data, 'audit_fields_matched_count')}건, "
                   f"불일치 {_count(data, 'audit_fields_mismatch_count')}건, "
                   f"확인 불가 {_count(data, 'audit_fields_unverified_count')}건입니다.")
-    facts = (f"업무 요청 {observed}건 중 감사 기록과 일치한 고유 요청 ID는 {matched}개입니다. "
-             f"요청 ID 누락은 {missing}건입니다. {detail} 종합 검사 결과는 {'통과' if passed else '실패'}입니다.")
+    facts = (f"응답이 기록된 업무 요청 {observed}건 중 감사 기록과 일치한 고유 요청 ID는 {matched}개입니다. "
+             f"감사 기록에만 있는 요청 ID는 {_count(data, 'sqlite_only_business_request_ids_count')}개입니다. "
+             f"요청 ID 누락은 {missing}건입니다. {detail} 저장 당시 종합 검사 결과는 {'통과' if passed else '실패'}입니다.")
     if "business_api_5xx_count" in data:
         facts += f" 전체 업무 API 5xx {_count(data, 'business_api_5xx_count')}건입니다."
     else:
         facts += " 저장 당시에는 업무 API 5xx를 검사하지 않았습니다."
     browser = result.get("normal_business_completeness", {}).get("playwright_react_spa", {})
+    if browser.get("browser_api") is not None:
+        facts += " " + BrowserApiCounts.model_validate(browser["browser_api"]).describe() + "입니다."
+    elif browser:
+        facts += " 브라우저의 응답 전 실패는 측정하지 않았습니다. 전체 요청의 성공 여부는 확인할 수 없습니다."
     health = browser.get("browser_health")
     if health is not None:
         if "browser_business_api_4xx_count" in data:

@@ -402,6 +402,38 @@ class NormalizedApplicationState(BaseModel):
         return _sanitize_str_tuple(v, is_url_like=False)
 
 
+class BrowserApiCounts(BaseModel):
+    """Same-origin business API attempts. Responses count receipt of headers, not completion."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+
+    started: int = Field(ge=0)
+    responses: int = Field(ge=0)
+    failed_before_response: int = Field(ge=0)
+    failed_after_response: int = Field(ge=0)
+    pending: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def check_partition(self) -> "BrowserApiCounts":
+        waiting_for_headers = self.started - self.responses - self.failed_before_response
+        waiting_for_body = self.pending - waiting_for_headers
+        if (not 0 <= waiting_for_headers <= self.pending
+                or self.failed_after_response + waiting_for_body > self.responses):
+            raise ValueError("Inconsistent browser API counts")
+        return self
+
+    def failure_reasons(self) -> list[str]:
+        if not self.started:
+            return ["browser_api_no_attempts"]
+        return [f"browser_api_{name}" for name in ("failed_before_response", "failed_after_response", "pending")
+                if getattr(self, name)]
+
+    def describe(self) -> str:
+        return (f"브라우저 업무 API 요청 {self.started}건, 응답 헤더 수신 {self.responses}건, "
+                f"응답 전 실패 {self.failed_before_response}건, 응답 후 실패 {self.failed_after_response}건, "
+                f"종료 시 미완료 {self.pending}건")
+
+
 class BrowserHealthCounts(BaseModel):
     """Counts for a single page workflow. A page error and a console error can overlap."""
 
@@ -427,14 +459,17 @@ class NormalizedObservationBundle(BaseModel):
     network_events: tuple[NormalizedNetworkEvent, ...] = ()
     application_states: tuple[NormalizedApplicationState, ...] = ()
     browser_health: BrowserHealthCounts | None = None
+    browser_api: BrowserApiCounts | None = None
     unmeasured_cost_notes: tuple[str, ...] = ()
 
     @model_serializer(mode="wrap")
-    def _omit_unmeasured_health(self, handler: Any) -> dict[str, Any]:
+    def _omit_unmeasured_browser_fields(self, handler: Any) -> dict[str, Any]:
         # Old bundles must retain their hashes. An observed zero is meaningful.
         data = handler(self)
         if self.browser_health is None:
             data.pop("browser_health", None)
+        if self.browser_api is None:
+            data.pop("browser_api", None)
         return data
 
     @field_validator("collected_at_utc")

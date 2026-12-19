@@ -27,6 +27,7 @@ import httpx
 
 from vsai.web.observation_model import (
     AuthSessionState,
+    BrowserApiCounts,
     BrowserHealthCounts,
     BrowserStorageCounts,
     CookieSecurityFlags,
@@ -374,6 +375,45 @@ class HttpxObservationCollector(ObservationCollectorAdapter):
         )
 
 
+class _BrowserApiCounter:
+    """Track request lifetimes, including attempts with no HTTP response. Never retain error text."""
+
+    def __init__(self, entry_url: str) -> None:
+        origin = urlsplit(entry_url)
+        self.origin = (origin.scheme, origin.netloc)
+        self.active: dict[Any, bool] = {}
+        self.started = self.responses = self.before = self.after = 0
+
+    def on_request(self, request: Any) -> None:
+        url = urlsplit(request.url)
+        if ((url.scheme, url.netloc) == self.origin and url.path.startswith("/api/")
+                and url.path != "/api/health" and request not in self.active):
+            self.active[request] = False
+            self.started += 1
+
+    def on_response(self, request: Any) -> None:
+        if self.active.get(request) is False:
+            self.active[request] = True
+            self.responses += 1
+
+    def on_finished(self, request: Any) -> None:
+        # A finish without an observed response is an unresolved observation gap.
+        if self.active.get(request) is True:
+            del self.active[request]
+
+    def on_failed(self, request: Any) -> None:
+        received = self.active.pop(request, None)
+        if received is True:
+            self.after += 1
+        elif received is False:
+            self.before += 1
+
+    def snapshot(self) -> BrowserApiCounts:
+        return BrowserApiCounts(started=self.started, responses=self.responses,
+                                failed_before_response=self.before, failed_after_response=self.after,
+                                pending=len(self.active))
+
+
 class _BrowserHealthCounter:
     """Count event types only. Never read message text, arguments or exceptions."""
 
@@ -426,7 +466,6 @@ class PlaywrightObservationCollector(ObservationCollectorAdapter):
     ) -> NormalizedObservationBundle:
         from playwright.sync_api import sync_playwright
 
-        origin_netloc = urlsplit(entry_url).netloc
         events: list[NormalizedNetworkEvent] = []
         app_states: list[NormalizedApplicationState] = []
         req_start_ts: dict[int, float] = {}
@@ -440,15 +479,22 @@ class PlaywrightObservationCollector(ObservationCollectorAdapter):
             context = browser.new_context()
             page = context.new_page()
             health = _BrowserHealthCounter()
+            api = _BrowserApiCounter(entry_url)
             page.on("console", health.on_console)
             page.on("pageerror", health.on_page_error)
 
             def _on_request(req: Any) -> None:
                 req_start_ts[id(req)] = time.perf_counter()
+                api.on_request(req)
+
+            def _on_failed(req: Any) -> None:
+                req_start_ts.pop(id(req), None)
+                api.on_failed(req)
 
             def _on_response(resp: Any) -> None:
                 try:
                     req = resp.request
+                    api.on_response(req)
                     raw_url = str(req.url)
                     final_url = str(resp.url)
                     canonical_path, qnames = _canonicalize_path(raw_url)
@@ -508,7 +554,8 @@ class PlaywrightObservationCollector(ObservationCollectorAdapter):
                     )
                     current_observed_actor["role"] = next_actor
 
-                    same_origin = urlsplit(raw_url).netloc == origin_netloc
+                    parsed_url = urlsplit(raw_url)
+                    same_origin = (parsed_url.scheme, parsed_url.netloc) == api.origin
                     events.append(
                         NormalizedNetworkEvent(
                             event_id=f"net-pw-{uuid.uuid4().hex[:10]}",
@@ -550,6 +597,8 @@ class PlaywrightObservationCollector(ObservationCollectorAdapter):
 
             page.on("request", _on_request)
             page.on("response", _on_response)
+            page.on("requestfinished", api.on_finished)
+            page.on("requestfailed", _on_failed)
 
             def _snapshot_state(step_label: str, auth_state: AuthSessionState, basis: str) -> None:
                 route_path = urlsplit(page.url).path or "/"
@@ -619,6 +668,10 @@ class PlaywrightObservationCollector(ObservationCollectorAdapter):
                 page.goto(entry_url, wait_until="networkidle")
                 _snapshot_state("initial_load", "unknown", "entry_navigation_complete")
 
+            # Freeze before teardown so closing a page cannot turn pending work into a network failure.
+            api_counts = api.snapshot()
+            page.remove_listener("request", _on_request)
+            page.remove_listener("response", _on_response)
             context.close()
             browser.close()
 
@@ -631,5 +684,6 @@ class PlaywrightObservationCollector(ObservationCollectorAdapter):
             network_events=tuple(events),
             application_states=tuple(app_states),
             browser_health=health.snapshot(),
+            browser_api=api_counts,
             unmeasured_cost_notes=("browser_gpu_and_chromium_subprocess_rss_not_included_in_python_rusage",),
         )
