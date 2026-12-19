@@ -92,6 +92,7 @@ def test_business_success_does_not_override_failed_audit(tmp_path, local_artifac
     assert pilot.main() == 1
     out = json.loads(capsys.readouterr().out)
     assert out["overall_passed"] is False and out["business_passed"] is True
+    assert out["browser_coverage"] is None
     assert "audit_event_mismatch_or_unverified" in out["failed_gates"]
     facts = summarize_run(run.directory, SummaryConfig()).facts
     assert "불일치 1건" in facts and "종합 검사 결과는 실패" in facts

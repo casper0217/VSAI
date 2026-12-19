@@ -774,14 +774,15 @@ def _execute_normal_pilot(run: ReportRun, seed: int, alt_seed: int) -> dict[str,
 def main() -> int:
     out = run_stack_a_v43_normal_pilot()
     result = load_run_result(out["run_dir"])
+    browser = result["normal_business_completeness"].get("playwright_react_spa", {})
     print(json.dumps({
         "run_dir": out["run_dir"],
         "overall_passed": result["overall_passed"],
         "business_passed": result["normal_business_completeness"]["overall_passed"],
         "failed_gates": result["verification_gate"]["failed_gates"],
         "work_item_updates": result["normal_business_completeness"].get("work_item_updates"),
-        "browser_coverage": result["normal_business_completeness"]["playwright_react_spa"]["browser_coverage"],
-        "browser_api": result["normal_business_completeness"].get("playwright_react_spa", {}).get("browser_api"),
+        "browser_coverage": browser.get("browser_coverage"),
+        "browser_api": browser.get("browser_api"),
         "all_bundles_protected": result["data_contract_consistency"]["all_bundles_protected"],
         "reset_reproducible": result["reset_reproducibility"]["reset_matches_initial_deterministically"],
     }, ensure_ascii=False, indent=2))
