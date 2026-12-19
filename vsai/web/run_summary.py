@@ -1,0 +1,213 @@
+"""Summarize completed observation records without modifying the original run."""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+from pathlib import Path
+from time import perf_counter
+from typing import Literal
+
+import httpx
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+from vsai.web.report_run import HAR_REPORT, LOCAL_REPORT, ReportFormat, load_report
+from vsai.web.summary_usage import OUTPUT_LIMIT, SummaryBudget, UsageTotals, reserve, settle
+
+
+class SummaryConfig(BaseModel):
+    """Independent of the page analysis client. Credentials are never serialized."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid", hide_input_in_errors=True)
+    provider: Literal["offline", "local", "openai"] = "offline"
+    model: str | None = Field(default=None, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_./:-]{0,127}$")
+    port: int = Field(default=11434, ge=1, le=65535)
+    budget: SummaryBudget = Field(default_factory=SummaryBudget.from_env)
+
+    @model_validator(mode="after")
+    def check_model(self) -> SummaryConfig:
+        if self.provider != "offline" and not self.model:
+            raise ValueError("A summary model is required")
+        if self.provider == "offline" and self.model is not None:
+            raise ValueError("Offline summaries do not use a model")
+        return self
+
+    @classmethod
+    def from_env(cls) -> SummaryConfig:
+        provider = os.getenv("VSAI_SUMMARY_PROVIDER", "offline")
+        if provider == "offline":
+            return cls(budget=SummaryBudget())
+        model = os.getenv("VSAI_SUMMARY_MODEL")
+        if provider == "openai":
+            return cls(provider="openai", model=model or os.getenv("OPENAI_MODEL"))
+        return cls(provider=provider, model=model, port=os.getenv("VSAI_SUMMARY_PORT", "11434"))
+
+
+class RunSummary(BaseModel):
+    provider: str
+    model: str | None
+    facts: str
+    commentary: str | None = None
+    status: Literal["ok", "no_data", "refused", "invalid_response", "timeout", "request_failed",
+                    "budget_blocked"] = "ok"
+    blocked_by: str | None = None
+    cumulative: UsageTotals | None = None
+    request_limit: int = 0
+    attempts: int = 0
+    input_tokens: int | None = 0
+    output_tokens: int | None = 0
+    cost_usd: float | Literal["UNKNOWN"] = 0.0
+    elapsed_ms: float = 0.0
+
+
+def _count(record: dict, key: str) -> int:
+    value = record.get(key)
+    if type(value) is not int or value < 0:
+        raise ValueError("Invalid observation count")
+    return value
+
+
+def _facts(layout: ReportFormat, result: dict) -> tuple[str, int]:
+    # Only typed counters and booleans enter the prompt, never stored text or identifiers.
+    if layout == HAR_REPORT:
+        data = result["completeness"]
+        total = _count(data, "total_raw_entries")
+        parsed = _count(data, "parsed_events_count")
+        skipped = _count(data, "skipped_malformed_entries_count")
+        truncated = _count(data, "truncated_by_max_steps_count")
+        missing = _count(data, "missing_request_id_count")
+        if parsed + skipped + truncated != total or missing > parsed:
+            raise ValueError("Inconsistent HAR counts")
+        if not total:
+            return "HAR에 기록된 항목이 없습니다.", 0
+        facts = (f"HAR 기록 {total}건 중 {parsed}건을 읽었습니다. 형식 오류로 {skipped}건을 건너뛰었고 "
+                 f"처리 한도로 {truncated}건이 제외됐습니다. 읽은 기록 중 요청 ID가 없는 항목은 {missing}건입니다.")
+        return facts, parsed
+    data = result["data_contract_consistency"]["audit_correlation_summary"]
+    observed = _count(data, "business_api_observed_events_count")
+    matched = _count(data, "matched_business_request_ids_count")
+    missing = _count(data, "missing_request_id_count")
+    passed = result["overall_passed"]
+    if type(passed) is not bool or matched + missing > observed:
+        raise ValueError("Inconsistent local counts")
+    facts = (f"업무 요청 {observed}건 중 감사 기록과 일치한 고유 요청 ID는 {matched}개입니다. "
+             f"요청 ID 누락은 {missing}건입니다. 종합 검사 결과는 {'통과' if passed else '실패'}입니다.")
+    return facts, observed
+
+
+def _usage_count(value: object) -> int | None:
+    return value if type(value) is int and 0 <= value <= 2**31 - 1 else None
+
+
+def _parse_response(response: httpx.Response, summary: RunSummary) -> None:
+    try:
+        body = response.json()
+        usage = body.get("usage") or {}
+        summary.input_tokens = _usage_count(usage.get("prompt_tokens"))
+        summary.output_tokens = _usage_count(usage.get("completion_tokens"))
+        if not response.is_success:
+            summary.status = "request_failed"
+            return
+        choice = body["choices"][0]
+        message = choice.get("message") or {}
+        if message.get("refusal") or choice.get("finish_reason") == "content_filter":
+            summary.status = "refused"
+            return
+        content = message.get("content")
+        if (choice.get("finish_reason") != "stop" or message.get("tool_calls")
+                or not isinstance(content, str) or not content.strip() or len(content) > 1500):
+            raise ValueError("Invalid summary")
+        summary.commentary = content.strip()
+    except (ValueError, AttributeError, KeyError, IndexError, TypeError):
+        summary.status = "invalid_response" if response.is_success else "request_failed"
+
+
+def summarize_run(directory: str | Path, config: SummaryConfig | None = None,
+                  *, transport: httpx.BaseTransport | None = None) -> RunSummary:
+    """Post-process one completed report. Never retry or switch providers on errors."""
+    config = config or SummaryConfig.from_env()
+    layout, result = load_report(directory)
+    if layout == LOCAL_REPORT and config.provider == "openai":
+        raise ValueError("Local lab reports cannot use external providers")
+    facts, observed = _facts(layout, result)
+    summary = RunSummary(provider=config.provider, model=config.model, facts=facts)
+    if not observed:
+        summary.status = "no_data"
+        return summary
+    if config.provider == "offline":
+        return summary
+
+    headers = {}
+    if config.provider == "openai":
+        key = os.getenv("OPENAI_API_KEY", "").strip()
+        if not key or not key.isascii() or not key.isprintable():
+            raise ValueError("OPENAI_API_KEY is missing or invalid")
+        headers["Authorization"] = f"Bearer {key}"
+        url = "https://api.openai.com/v1/chat/completions"
+        limit = {"max_completion_tokens": OUTPUT_LIMIT}
+    else:
+        url = f"http://127.0.0.1:{config.port}/v1/chat/completions"
+        limit = {"max_tokens": OUTPUT_LIMIT}
+
+    payload = {
+        "model": config.model,
+        "messages": [
+            {"role": "system", "content": (
+                "한국어로 운영 기록을 읽는 담당자에게 관측 범위와 누락이 해석에 미치는 영향을 "
+                "두 문장 이내로 설명하세요. 제공된 집계만 사용하고 원인이나 보안 판정을 추측하지 마세요."
+            )},
+            {"role": "user", "content": summary.facts},
+        ],
+        **limit,
+    }
+    input_bytes = sum(len(m["content"].encode("utf-8")) for m in payload["messages"])
+    if config.budget.ledger.resolve().is_relative_to(Path(directory).resolve()):
+        raise ValueError("The usage ledger must be outside the original run")
+    call_id, reason, totals = reserve(config.budget, result["run_id"], config.provider,
+                                      config.model, input_bytes)
+    if call_id is None:
+        summary.status = "budget_blocked"
+        summary.blocked_by = reason
+        summary.cumulative = totals
+        return summary
+    summary.request_limit = 1
+    summary.input_tokens = summary.output_tokens = None
+    start = perf_counter()
+    try:
+        with httpx.Client(transport=transport, timeout=30, follow_redirects=False, trust_env=False) as client:
+            summary.attempts = 1
+            response = client.post(url, headers=headers, json=payload)
+            _parse_response(response, summary)
+    except httpx.TimeoutException:
+        summary.status = "timeout"
+    except httpx.HTTPError:
+        summary.status = "request_failed"
+    finally:
+        summary.elapsed_ms = round((perf_counter() - start) * 1000, 2)
+    cost, summary.cumulative = settle(config.budget, call_id, config.provider, summary.status,
+                                      summary.elapsed_ms, summary.input_tokens, summary.output_tokens)
+    summary.cost_usd = cost if cost is not None else "UNKNOWN"
+    return summary
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("directory", type=Path, help="완료된 실행 폴더")
+    args = parser.parse_args()
+    try:
+        config = SummaryConfig.from_env()
+    except ValueError:
+        parser.error("요약 제공자와 모델, 포트, 예산 및 단가 설정을 확인하세요.")
+    try:
+        summary = summarize_run(args.directory, config)
+    except sqlite3.Error:
+        parser.error("요약 사용량 장부를 읽거나 기록할 수 없습니다. 재실행 전 장부를 확인하세요.")
+    except (ValueError, KeyError, TypeError, AttributeError, OSError, RuntimeError):
+        parser.error("완료된 실행 기록과 제공자 설정을 확인하세요. 격리 랩 기록은 외부로 전송할 수 없습니다.")
+    print(summary.model_dump_json(indent=2))
+    return 0 if summary.status in {"ok", "no_data"} else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
