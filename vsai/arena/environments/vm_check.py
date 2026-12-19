@@ -1,4 +1,4 @@
-"""Opt-in Linux/QEMU check of disposable Arena state. No application or network.
+"""Opt-in Linux/QEMU check of disposable Arena state and offline report review.
 
 Only use a trusted x86-64 kernel with a separately verified SHA-256. The guest
 runs a fixed in-memory fixture and sees exactly one disposable virtual disk.
@@ -19,7 +19,7 @@ import sys
 import tempfile
 import time
 
-# No shell input or external workload. Only the two literal verbs below are
+# No shell input or external workload. Only the fixed verbs below are
 # accepted. The guest's boot ID distinguishes restore from a fresh boot.
 _INIT = b"""#!/bin/busybox sh
 set -eu
@@ -37,19 +37,36 @@ write_state() {
     printf '%s' "$1" > /memory
     busybox dd if=/memory of=/dev/vda bs=8 count=1 conv=fsync 2>/dev/null
 }
+write_report() {
+    busybox dd if=/case/latest_scan.json of=/dev/vda bs=512 seek=1 count=8 conv=fsync 2>/dev/null
+    busybox rm /case/latest_scan.json
+}
 state() {
     set -- /sys/class/net/*
     [ "$#" = 1 ] && [ "$1" = /sys/class/net/lo ] || exit 1
     ram=$(busybox cat /memory)
     disk=$(busybox dd if=/dev/vda bs=512 count=1 iflag=direct 2>/dev/null | busybox head -c 8)
     echo "VSAI $phase $boot lo $ram $disk"
+    if [ -f /probe.py ]; then
+        busybox dd if=/dev/vda of=/case/latest_scan.json bs=512 skip=1 count=8 iflag=direct 2>/dev/null
+        /usr/bin/python3 -I -S -B /probe.py
+    fi
 }
 write_state BASELINE
+if [ -f /probe.py ]; then write_report; fi
 phase=ready
 state
 while read -r phase; do
     case "$phase" in
-        change) write_state MODIFIED ;;
+        change)
+            write_state MODIFIED
+            if [ -f /probe.py ]; then
+                busybox sed -i 's/"E2"/"E9"/' /case/latest_scan.json
+                write_report
+            fi ;;
+        document)
+            [ -f /probe.py ] || exit 1
+            echo changed >> /case/report.md ;;
         verify) ;;
         *) exit 1 ;;
     esac
@@ -61,7 +78,7 @@ _ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "HOME": "/nonexistent"}
 _TIMEOUT = 90
 
 
-def _prepare(root: Path, kernel: Path, expected: str) -> str:
+def _prepare(root: Path, kernel: Path, expected: str, inputs: tuple[bytes, bytes] | None = None) -> str:
     if not re.fullmatch("[a-f0-9]{64}", expected) or not kernel.is_file():
         raise ValueError("A trusted kernel and a full lowercase SHA-256 are required")
     if not 0 < kernel.stat().st_size <= 128 * 1024 * 1024:
@@ -70,18 +87,25 @@ def _prepare(root: Path, kernel: Path, expected: str) -> str:
     shutil.copyfile(kernel, copy)
     if hashlib.sha256(copy.read_bytes()).hexdigest() != expected:
         raise ValueError("Kernel digest mismatch")
+    tree = root / "guest"
+    tree.mkdir()
     for name in ("bin", "dev", "proc", "sys"):
-        (root / name).mkdir()
-    shutil.copyfile("/usr/bin/busybox", root / "bin/busybox")
-    (root / "bin/busybox").chmod(0o755)
-    (root / "init").write_bytes(_INIT)
-    (root / "init").chmod(0o755)
-    files = b"bin\nbin/busybox\ndev\nproc\nsys\ninit\n"
-    for name in files.decode().splitlines():
-        os.utime(root / name, (0, 0))
+        (tree / name).mkdir()
+    shutil.copyfile("/usr/bin/busybox", tree / "bin/busybox")
+    (tree / "bin/busybox").chmod(0o755)
+    (tree / "init").write_bytes(_INIT)
+    (tree / "init").chmod(0o755)
+    if inputs:
+        from .vm_review import stage
+        stage(tree, inputs)
+    # Only the explicit guest tree is included. The kernel stays outside the archive.
+    names = sorted(p.relative_to(tree).as_posix() for p in tree.rglob("*"))
+    files = ("\0".join(names) + "\0").encode()
+    for name in names:
+        os.utime(tree / name, (0, 0))
     with (root / "initrd").open("xb") as out:
-        subprocess.run(["cpio", "--quiet", "-o", "-H", "newc", "--reproducible", "--owner=0:0"],
-                       cwd=root, env=_ENV, input=files, stdout=out, timeout=10, check=True)
+        subprocess.run(["cpio", "--quiet", "-0", "-o", "-H", "newc", "--reproducible", "--owner=0:0"],
+                       cwd=tree, env=_ENV, input=files, stdout=out, timeout=10, check=True)
     subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "state.qcow2", "16M"],
                    cwd=root, env=_ENV, stdin=subprocess.DEVNULL, timeout=10, check=True)
     return hashlib.sha256((root / "initrd").read_bytes()).hexdigest()
@@ -137,7 +161,7 @@ def _expect(lines: _Lines, phase: str, boot: str | None = None) -> str:
     return fields[2]
 
 
-def _exercise(process, console: socket.socket) -> dict:
+def _exercise(process, console: socket.socket, inputs: tuple[bytes, bytes] | None = None) -> dict:
     deadline = time.monotonic() + _TIMEOUT
     monitor = _Lines(process.stdout.fileno(), deadline)
     serial = _Lines(console.fileno(), deadline)
@@ -163,27 +187,44 @@ def _exercise(process, console: socket.socket) -> dict:
             raise RuntimeError(f"Snapshot operation failed at {action}")
         qmp("cont")
 
+    reviews = []
+
+    def observe(phase, boot=None):
+        started = time.monotonic()
+        if phase != "ready":
+            console.sendall(phase.encode() + b"\n")
+        identity = _expect(serial, phase, boot)
+        if inputs:
+            from .vm_review import check_response
+            result = check_response(serial.read(), phase, inputs)
+            reviews.append(dict(phase=phase, **result, elapsed_seconds=round(time.monotonic() - started, 3)))
+        return identity
+
     qmp("qmp_capabilities")
-    boot = _expect(serial, "ready")
+    boot = observe("ready")
     snapshot("savevm")
-    console.sendall(b"change\n")
-    _expect(serial, "change", boot)
-    snapshot("loadvm")
-    console.sendall(b"verify\n")
-    _expect(serial, "verify", boot)
+    for damage in (("change", "document") if inputs else ("change",)):
+        observe(damage, boot)
+        snapshot("loadvm")
+        observe("verify", boot)
     qmp("quit")
     if process.wait(timeout=5):
         raise RuntimeError("VM did not exit cleanly")
     return {"qemu": ".".join(str(version[k]) for k in ("major", "minor", "micro")),
             "acceleration": "tcg", "guest_interfaces": ["lo"], "same_boot": True,
-            "memory_and_disk": ["BASELINE", "MODIFIED", "BASELINE"]}
+            "memory_and_disk": ["BASELINE", "MODIFIED", "BASELINE"],
+            **({"reviews": reviews} if inputs else {})}
 
 
-def check_vm(kernel: Path, expected_sha256: str) -> dict:
+def check_vm(kernel: Path, expected_sha256: str, *, review: bool = False) -> dict:
     start = time.monotonic()
+    inputs = None
+    if review:
+        from .vm_review import fixture
+        inputs = fixture()
     with tempfile.TemporaryDirectory(prefix="vsai-vm-") as tmp:
         root = Path(tmp)
-        initrd_sha256 = _prepare(root, kernel, expected_sha256)
+        initrd_sha256 = _prepare(root, kernel, expected_sha256, inputs)
         # Only an anonymous local socket pair, without a listening port or filesystem path.
         host, guest = socket.socketpair(socket.AF_UNIX)
         with host, guest, subprocess.Popen(
@@ -192,15 +233,15 @@ def check_vm(kernel: Path, expected_sha256: str) -> dict:
         ) as process:
             guest.close()
             try:
-                result = _exercise(process, host)
+                result = _exercise(process, host, inputs)
             finally:
                 if process.poll() is None:
                     process.kill()
         # Read the active disk after shutdown, independently of guest RAM and console output.
         subprocess.run(["qemu-img", "dd", "-f", "qcow2", "if=state.qcow2", "of=sector",
-                        "bs=512", "count=1"], cwd=root, env=_ENV, stdin=subprocess.DEVNULL,
+                        "bs=512", "count=9" if inputs else "count=1"], cwd=root, env=_ENV, stdin=subprocess.DEVNULL,
                        stdout=subprocess.DEVNULL, timeout=10, check=True)
-        if (root / "sector").read_bytes() != b"BASELINE" + bytes(504):
+        if (root / "sector").read_bytes() != b"BASELINE" + bytes(504) + (inputs[0] if inputs else b""):
             raise RuntimeError("The active disk did not return to its initial state")
     return dict(result, disk_checked_after_shutdown=True,
                 kernel_sha256=expected_sha256, initrd_sha256=initrd_sha256,
@@ -211,11 +252,13 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kernel", type=Path, required=True)
     parser.add_argument("--sha256", required=True)
+    parser.add_argument("--review", action="store_true", help="Check a synthetic report with the dashboard reader")
     args = parser.parse_args()
+    start = time.monotonic()
     try:
-        print(json.dumps(check_vm(args.kernel, args.sha256), indent=2))
-    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError, KeyError) as exc:
-        print(f"VM check incomplete: {exc}", file=sys.stderr)
+        print(json.dumps(check_vm(args.kernel, args.sha256, review=args.review), indent=2, ensure_ascii=False))
+    except (ValueError, RuntimeError, OSError, subprocess.SubprocessError, KeyError, ImportError) as exc:
+        print(f"VM check incomplete after {time.monotonic()-start:.2f}s: {exc}", file=sys.stderr)
         return 1
     return 0
 
