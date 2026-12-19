@@ -79,6 +79,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   @media (max-width:960px){ .split { grid-template-columns:1fr; } }
   pre { background:#0b1220; padding:12px; border-radius:8px; overflow:auto; max-height:460px; font-size:12px; white-space:pre-wrap; margin:0; }
   .filters { display:flex; gap:8px; margin-bottom:12px; flex-wrap:wrap; }
+  #finding-count { font-size:14px; font-weight:600; color:#bae6fd; margin:0 0 5px; }
+  #tab-findings summary { cursor:pointer; color:var(--accent); font-weight:600; }
+  #tb-findings td { overflow-wrap:anywhere; line-height:1.55; }
+  #tb-findings td:nth-child(4) { min-width:130px; }
+  #tb-findings small { display:block; color:var(--muted); margin-bottom:6px; }
+  #tb-findings details div { margin-top:8px; }
+  #tab-findings .group-note { color:var(--muted); font-size:12px; margin:0 0 12px; }
   .report-link { max-width:100%; overflow-wrap:anywhere; color:var(--accent); cursor:pointer; text-decoration:underline; display:block; margin:5px 0; font-size:13px; }
 </style>
 </head>
@@ -143,14 +150,18 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="card">
       <div class="filters">
         <input id="f-cwe" placeholder="분류 또는 대상 검색" aria-label="분류 또는 대상 검색" oninput="renderFindings()" />
-        <select id="f-status" onchange="renderFindings()">
+        <select aria-label="판정 상태" id="f-status" onchange="renderFindings()">
           <option value="">전체 상태</option>
           <option value="CONFIRMED">확정 표시</option>
           <option value="SUSPECTED">의심</option>
           <option value="OBSERVED">관찰</option>
           <option value="INCONCLUSIVE">판단 보류</option>
+          <option value="UNKNOWN">미확인</option>
+          <option value="FALSE_POSITIVE">오경고</option>
+          <option value="RESOLVED">해결</option>
+          <option value="REMEDIATED">조치 완료</option>
         </select>
-        <select id="f-sev" onchange="renderFindings()">
+        <select aria-label="심각도" id="f-sev" onchange="renderFindings()">
           <option value="">전체 심각도</option>
           <option value="CRITICAL">긴급</option>
           <option value="HIGH">높음</option>
@@ -159,8 +170,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           <option value="INFO">참고</option>
         </select>
       </div>
+      <p id="finding-count" role="status"></p>
+      <p class="group-note">미해결 항목부터 심각도 순으로 표시합니다. 묶음 수로 실제 문제 수를 알 수 없습니다. 원본을 펼쳐 대상과 근거 번호를 확인하세요.</p>
       <table>
-        <thead><tr><th>분류</th><th>상태</th><th>심각도</th><th>대상</th><th>근거 요약</th><th>권장 조치</th></tr></thead>
+        <thead><tr><th>묶음 · 분류</th><th>상태</th><th>심각도</th><th>원본 기록</th><th>근거 요약</th><th>권장 조치</th></tr></thead>
         <tbody id="tb-findings"></tbody>
       </table>
     </div>
@@ -353,24 +366,54 @@ function renderFindings() {
   const q = document.getElementById('f-cwe').value.trim().toLowerCase();
   const st = document.getElementById('f-status').value;
   const sv = document.getElementById('f-sev').value;
-  const rows = (LATEST.findings || []).filter(f =>
-    (!q || String(f.cwe_id || '').toLowerCase().includes(q) || String(f.asset_id || '').toLowerCase().includes(q)) &&
-    (!st || f.status === st) &&
-    (!sv || f.severity === sv)
-  );
+  const groups = LATEST.result_info?.finding_groups || [];
+  const rows = groups.map((indices, id) => ({
+    number: id + 1,
+    total: indices.length,
+    matches: indices.filter(index => {
+      const f = LATEST.findings[index];
+      return (!q || [f.cwe_id, f.asset_id].some(v => (v || '').toLowerCase().includes(q))) &&
+             (!st || f.status === st) && (!sv || f.severity === sv);
+    })
+  })).filter(group => group.matches.length);
+  const count = rows.reduce((n, group) => n + group.matches.length, 0);
+  document.getElementById('finding-count').textContent = LATEST.result_info ?
+    `판정 기록 ${count}건 · 검토 묶음 ${rows.length}개` +
+    (q || st || sv ? ` (전체 ${LATEST.findings.length}건 · ${groups.length}개)` : '') : '';
   const labels = {CONFIRMED:'확정 표시', SUSPECTED:'의심', OBSERVED:'관찰', INCONCLUSIVE:'판단 보류',
                   UNKNOWN:'미확인', FALSE_POSITIVE:'오경고', RESOLVED:'해결', REMEDIATED:'조치 완료'};
   const table = document.getElementById('tb-findings');
   const headers = table.closest('table').querySelectorAll('th');
   const severity = {CRITICAL:'긴급', HIGH:'높음', MEDIUM:'보통', LOW:'낮음', INFO:'참고'};
   table.replaceChildren();
-  for (const finding of rows) {
+  const display = value => typeof value === 'string' && value.trim() ? value : '미기록';
+  for (const {number, total, matches} of rows) {
+    const finding = LATEST.findings[matches[0]];
     const row = table.insertRow();
-    for (const value of [finding.cwe_id, labels[finding.status] || '미확인', severity[finding.severity],
-                         finding.asset_id, finding.claim, finding.remediation]) {
+    const claims = [finding.claim, ...(finding.additional_claims || [])].map(display);
+    for (const value of [`#${number} · ${display(finding.cwe_id)}`, labels[finding.status] || '미확인',
+                         severity[finding.severity], '', claims.join(' / '), finding.remediation]) {
       const cell = row.insertCell();
       cell.dataset.label = headers[cell.cellIndex].textContent;
-      cell.textContent = typeof value === 'string' && value.trim() ? value : '미기록';
+      if (cell.cellIndex !== 3) {
+        cell.textContent = display(value);
+        continue;
+      }
+      const details = document.createElement('details');
+      const summary = document.createElement('summary');
+      summary.textContent = matches.length === total ? `원본 ${total}건` : `원본 ${total}건 중 ${matches.length}건`;
+      details.open = matches.length === 1;
+      details.append(summary);
+      for (const index of matches) {
+        const item = LATEST.findings[index];
+        const source = document.createElement('div');
+        source.textContent = `#${index + 1} · ${display(item.asset_id)}`;
+        const refs = document.createElement('small');
+        refs.textContent = `판정 ${display(item.id)} · 근거 ${display((item.evidence_ids || []).join(', '))}`;
+        source.append(refs);
+        details.append(source);
+      }
+      cell.append(details);
     }
   }
   if (!rows.length) {

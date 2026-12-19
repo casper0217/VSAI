@@ -275,3 +275,47 @@ def test_partial_report_matches_the_browser_and_displays_actions(tmp_path):
             page.screenshot(path=tmp_path / "partial-mobile.png", full_page=True)
         finally:
             browser.close()
+
+
+def test_group_filter_retains_original_numbers_and_all_targets(tmp_path):
+    from playwright.sync_api import expect, sync_playwright
+
+    folder = tmp_path / "reports"
+    folder.mkdir()
+    common = dict(status="OBSERVED", cwe_id="분류", severity="HIGH", claim="기록 대조", remediation="원본 확인")
+    data = sample()
+    data["findings"] = [dict(common, id=str(i), asset_id=f"page-{i}", evidence_ids=[f"ev-{i}"])
+                        for i in range(3)]
+    data["findings"][1].update(status="INCONCLUSIVE", severity="CRITICAL", claim="다른 근거")
+    (folder / "latest_scan.json").write_text(json.dumps(data))
+    with dashboard(tmp_path) as client, sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        try:
+            page = browser.new_page(viewport={"width": 1200, "height": 760})
+            page.route("**/*", lambda route: route.continue_() if
+                       route.request.url.startswith(str(client.base_url).rstrip("/") + "/") else route.abort())
+            page.goto(str(client.base_url))
+            page.get_by_role("button", name="2. 판정과 근거").click()
+            expect(page.locator("#finding-count")).to_have_text("판정 기록 3건 · 검토 묶음 2개")
+            rows = page.locator("#tb-findings tr")
+            expect(rows).to_have_count(2)
+            expect(rows.first).to_contain_text("다른 근거")
+            rows.last.locator("summary").click()
+            expect(rows.last).to_contain_text("#1 · page-0")
+            expect(rows.last).to_contain_text("#3 · page-2")
+            expect(rows.last).to_contain_text("ev-2")
+            page.locator("#f-cwe").fill("page-2")
+            expect(rows).to_have_count(1)
+            expect(rows.first).to_contain_text("#2 · 분류")
+            expect(rows.first).to_contain_text("원본 2건 중 1건")
+            expect(rows.first).not_to_contain_text("page-0")
+            expect(rows.first).to_contain_text("#3 · page-2")
+            page.set_viewport_size({"width": 390, "height": 844})
+            assert page.evaluate("document.documentElement.scrollWidth <= window.innerWidth")
+            page.locator("#f-status").select_option("INCONCLUSIVE")
+            expect(rows.first).to_contain_text("조건에 맞는 판정 결과가 없습니다")
+            page.locator("#f-cwe").fill("")
+            expect(rows.first).to_contain_text("#2 · page-1")
+            expect(page.locator("#k-findings")).to_have_text("3")
+        finally:
+            browser.close()

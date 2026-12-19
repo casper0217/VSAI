@@ -4,15 +4,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from vsai.acip.schemas import Evidence, Finding
+from vsai.core.finding_groups import finding_rows, finding_section
 from vsai.core.ingestor import PageSnapshot
 from vsai.core.llm_client import PageAnalysisResult
 from vsai.core.report_summary import ReportSummary
 from vsai.core.session import RoleComparisonResult
 from vsai.core.skill_loader import Skill
-
-
-def _cell(value: str) -> str:
-    return " ".join(value.split()).replace("|", "&#124;").replace("<", "&lt;").replace(">", "&gt;") or "미기록"
 
 
 class MarkdownReporter:
@@ -53,6 +50,10 @@ class MarkdownReporter:
             "# VSAI / ACIP v3.1 웹 보안 점검 리포트",
             "",
             *([summary.markdown(), ""] if summary else []),
+            finding_section(finding_rows(findings, evidences)),
+            "",
+            "## 2. 페이지별 응답 기록",
+            "",
             f"- **생성 시각 (UTC):** {now.isoformat()}",
             f"- **저장된 페이지 기록:** {len(snapshots)}건",
             f"- **전체 판정 기록:** {len(findings)}건",
@@ -60,8 +61,6 @@ class MarkdownReporter:
             f"- **로드된 Skill 모듈 (총 {len(skills)}개):** {skill_summary}",
             "",
             "---",
-            "",
-            "## 1. 페이지별 응답 기록",
             "",
             "| URL | HTTP | 누락 헤더 수 | 폼 수 | Discovery 점수 | 비고 |",
             "| :--- | :---: | :---: | :---: | :---: | :--- |",
@@ -74,69 +73,6 @@ class MarkdownReporter:
                 f"| `{snap.url}` | `{snap.status_code}` | {len(snap.missing_security_headers)} "
                 f"| {len(snap.forms)} | {score_val:+.1f} | {note} |"
             )
-
-        if findings:
-            # 사이트 전역 공통 헤더 이슈(CWE-693, CWE-942) 및 동일 JS 번들 중복(CWE-79/CWE-798)은 그룹으로 묶고,
-            # 개별 엔드포인트 고유 취약점을 최상단에 강조
-            global_cwes = {"CWE-693", "CWE-942"}
-            endpoint_findings: list[Finding] = []
-            seen_js_claims: set[tuple[str, str]] = set()
-            grouped_global: dict[tuple[str, str, str, str], list[str]] = {}
-            for f in findings:
-                claim = (
-                    evidences[f.evidence_ids[0]].claim
-                    if f.evidence_ids and f.evidence_ids[0] in evidences
-                    else ""
-                )
-                if f.cwe_id in global_cwes:
-                    key = (f.cwe_id, f.status.value, claim, f.remediation)
-                    grouped_global.setdefault(key, []).append(f.asset_id)
-                elif f.cwe_id in ("CWE-79", "CWE-798") and "JS 번들" in claim:
-                    js_key = (f.cwe_id, claim)
-                    if js_key not in seen_js_claims:
-                        seen_js_claims.add(js_key)
-                        endpoint_findings.append(f)
-                else:
-                    endpoint_findings.append(f)
-
-            lines.extend(
-                [
-                    "",
-                    "---",
-                    "",
-                    "## 2. 판정과 근거",
-                    "",
-                    "### 2.1 개별 엔드포인트 고유 이슈 (우선 검토)",
-                    "",
-                    "| CWE | 상태 | 심각도 | 대상 URL | 근거 요약 | 권장 조치 |",
-                    "| :--- | :---: | :---: | :--- | :--- | :--- |",
-                ]
-            )
-            if not endpoint_findings:
-                lines.append("| - | - | - | - | 발견된 개별 엔드포인트 고유 이슈 없음 | - |")
-            else:
-                for f in endpoint_findings:
-                    ev_summary = ""
-                    if f.evidence_ids and f.evidence_ids[0] in evidences:
-                        ev_summary = evidences[f.evidence_ids[0]].claim
-                    lines.append(
-                        f"| `{f.cwe_id}` | `{f.status.value}` | `{f.severity}` | `{f.asset_id}` | {_cell(ev_summary)} | {_cell(f.remediation)} |"
-                    )
-
-            if grouped_global:
-                lines.extend(
-                    [
-                        "",
-                        "### 2.2 사이트 전역 공통 설정 이슈 (중복 요약)",
-                        "",
-                        "| CWE | 상태 | 영향 경로 수 | 근거 요약 | 권장 조치 |",
-                        "| :--- | :---: | :---: | :--- | :--- |",
-                    ]
-                )
-                for (cwe_id, status_val, claim, remediation), urls in grouped_global.items():
-                    lines.append(
-                        f"| `{cwe_id}` | `{status_val}` | {len(urls)}건 | {_cell(claim)} | {_cell(remediation)} |"
-                    )
 
         lines.extend(
             [

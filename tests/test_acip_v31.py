@@ -215,7 +215,7 @@ def test_web_bridge_cwe209_cwe862_and_report_grouping(tmp_path: Path) -> None:
     )
     assert any(f.cwe_id == "CWE-862" and f.severity == "HIGH" for f in admin_findings)
 
-    # 3. 리포트에서 전역 헤더 이슈(CWE-693)는 2.2로 묶이고 고유 이슈(CWE-209, CWE-862)는 2.1에 분리되는지 확인
+    # 3. 같은 근거는 묶고 개별 판정도 원본 번호로 찾을 수 있어야 한다.
     all_findings = err_findings + admin_findings
     reporter = MarkdownReporter(output_dir=tmp_path)
     report_path = reporter.generate(
@@ -226,9 +226,10 @@ def test_web_bridge_cwe209_cwe862_and_report_grouping(tmp_path: Path) -> None:
         acip_evidences=engine.evidences,
     )
     text = report_path.read_text(encoding="utf-8")
-    assert "### 2.1 개별 엔드포인트 고유 이슈" in text
-    assert "### 2.2 사이트 전역 공통 설정 이슈" in text
-    assert "| `CWE-693` | `OBSERVED` | 2건 |" in text
+    assert "CWE-693 · 2건" in text
+    assert "CWE-209 · 1건" in text and "CWE-862 · 1건" in text
+    for index, finding in enumerate(all_findings, 1):
+        assert f"| {index} | {finding.asset_id} |".replace("_", "&#95;") in text
 
 
 def test_openai_acip_adapter_status_separation() -> None:

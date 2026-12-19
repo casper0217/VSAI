@@ -16,6 +16,7 @@ from vsai.acip.schemas import ExecutionMode, Finding
 from vsai.configs.settings import VSAIConfig
 from vsai.core.asm_diff import ASMDiffScanner
 from vsai.core.explorer import ExplorationEngine
+from vsai.core.finding_groups import finding_rows
 from vsai.core.guardrail import Guardrail
 from vsai.core.ingestor import PageSnapshot, WebIngestor
 from vsai.core.llm_client import LLMRefusalError, OpenAIProvider, PageAnalysisResult
@@ -344,22 +345,7 @@ async def run(
             }
             for s in snapshots
         ],
-        "findings": [
-            {
-                "id": f.id,
-                "cwe_id": f.cwe_id,
-                "status": f.status.value,
-                "severity": f.severity,
-                "asset_id": f.asset_id,
-                "remediation": f.remediation,
-                "claim": (
-                    evidence_engine.evidences[f.evidence_ids[0]].claim
-                    if f.evidence_ids and f.evidence_ids[0] in evidence_engine.evidences
-                    else ""
-                ),
-            }
-            for f in acip_findings
-        ],
+        "findings": finding_rows(acip_findings, evidence_engine.evidences),
         "role_comparisons": [c.model_dump() for c in role_comparisons],
         "asm_diff": asm_diff,
     }

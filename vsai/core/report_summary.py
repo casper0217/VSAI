@@ -88,7 +88,8 @@ def describe_result(data: dict) -> ReportSummary:
     pending = statuses["SUSPECTED"] + statuses["INCONCLUSIVE"] + statuses["UNKNOWN"]
     observed = statuses["OBSERVED"]
     other = len(findings) - confirmed - observed - pending
-    missing = sum(not isinstance(f.get("claim"), str) or not f["claim"].strip()
+    missing = sum(any(not isinstance(claim, str) or not claim.strip()
+                      for claim in (f.get("claim"), *f.get("additional_claims", [])))
                   for f in findings if f.get("status") == "CONFIRMED")
     if missing:
         limits.append(f"확정으로 기록됐지만 근거 요약이 없는 항목 {missing}건")

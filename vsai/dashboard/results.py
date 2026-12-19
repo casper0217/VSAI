@@ -10,15 +10,25 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
+from vsai.core.finding_groups import HEADING, finding_section, group_indices
 from vsai.core.report_summary import describe_result, usable_page
 
 
 def _matches_summary(document: dict, markdown: bytes) -> bool:
-    # Compare the opening summary only. Page content later in the report is untrusted.
+    # Match only the opening blocks. Later page content is untrusted.
     heading, _, body = markdown.replace(b"\r\n", b"\n").partition(b"\n\n")
-    if "report_counts" not in document:
-        return not body.startswith("## 한눈에 보는 점검 결과".encode())
-    return heading.startswith(b"# ") and body.startswith(describe_result(document).markdown().encode() + b"\n\n")
+    if "report_counts" in document:
+        summary = describe_result(document).markdown().encode() + b"\n\n"
+        if not heading.startswith(b"# ") or not body.startswith(summary):
+            return False
+        body = body[len(summary):]
+    elif body.startswith("## 한눈에 보는 점검 결과".encode()):
+        return False
+    if body.startswith(HEADING.encode()):
+        expected = finding_section(document["findings"]).encode() + b"\n\n"
+        return body.startswith(expected)
+    # Older reports did not include the grouped section.
+    return "finding_format" not in document
 
 
 def publish_result(report: Path, data: dict, *, ai_requested: bool, analysis_count: int) -> None:
@@ -32,6 +42,8 @@ def publish_result(report: Path, data: dict, *, ai_requested: bool, analysis_cou
         "ai_requested": ai_requested,
         "analysis_count": analysis_count,
     }
+    if "report_counts" in data:
+        document["finding_format"] = 1
     if not _matches_summary(document, markdown):
         raise ValueError("Report summary differs from the recorded counts")
     encoded = json.dumps(document, ensure_ascii=False, indent=2, allow_nan=False)
@@ -73,6 +85,11 @@ def read_result(folder: Path, phase: str = "idle", run_id: str | None = None) ->
         if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
             return _empty("invalid")
 
+    try:
+        groups = group_indices(data["findings"])
+    except ValueError:
+        return _empty("invalid")
+
     # Legacy reports lack a digest. Only show them as previously saved data.
     if phase == "finished" or "report_sha256" in data or "run_id" in data or "report_counts" in data:
         name = data.get("report_name")
@@ -89,7 +106,7 @@ def read_result(folder: Path, phase: str = "idle", run_id: str | None = None) ->
                 return _empty("unverified")
         except (OSError, ValueError):
             return _empty("unverified")
-    info = {"state": "current" if phase == "finished" else "saved",
+    info = {"finding_groups": groups, "state": "current" if phase == "finished" else "saved",
             "saved_at": saved_at.isoformat(), "summary": asdict(describe_result(data))}
     if not any(map(usable_page, data["snapshots"])):
         info["state"] = "no_data"
