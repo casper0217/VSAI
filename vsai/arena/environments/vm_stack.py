@@ -49,7 +49,7 @@ def create_disk(root: Path) -> None:
     _run(root, ["qemu-img", "convert", "-f", "raw", "-O", "qcow2", "empty.raw", "state.qcow2"])
 
 
-def check_response(line: bytes, phase: str, previous: list[dict]) -> dict:
+def check_response(line: bytes, phase: str, previous: list[dict], *, browser: bool = False) -> dict:
     if not line.startswith(b"STACK ") or len(previous) >= len(_PHASES) or phase != _PHASES[len(previous)]:
         raise RuntimeError("Unexpected workflow step")
     record = json.loads(line[6:])
@@ -69,6 +69,10 @@ def check_response(line: bytes, phase: str, previous: list[dict]) -> dict:
         expected = [[phase + "-login", 200, None, None], [phase + "-before", 200, item, "open"],
                     [phase + "-update", 200, item, "in_progress"], [phase + "-after", 200, item, "in_progress"]]
     canonical = dict(item=item, responses=expected, sha256=digest)
+    if browser and changed:
+        from .vm_browser import validate
+        validate(record, phase)
+        canonical = record
     if line != b"STACK " + json.dumps(canonical, separators=(",", ":")).encode():
         raise ValueError("Unexpected HTTP response sequence")
     return dict(phase=phase, **canonical)
@@ -97,7 +101,10 @@ def _inspect(path: Path, record: dict) -> tuple[dict, tuple]:
                     (row[0], "PATCH", route), (row[0], "GET", route)]
         expected = [(response[0], actor, method, target, response[1])
                     for response, (actor, method, target) in zip(record["responses"], requests)]
-        if events != expected or len(events) != (4 if changed else 0):
+        if "ui" in record:
+            from .vm_browser import check_audit
+            check_audit(events, row[0], record["responses"])
+        elif events != expected or len(events) != (4 if changed else 0):
             raise ValueError("HTTP and audit history differ")
         # Only the selected item's status and update time may change. Keep the other data local.
         stable = (

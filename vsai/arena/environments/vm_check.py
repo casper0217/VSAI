@@ -36,6 +36,10 @@ boot=$(busybox cat /proc/sys/kernel/random/boot_id)
 if [ -f /stack.py ]; then
     busybox mount -t ext4 /dev/vda /state
     busybox ip link set lo up
+    if [ -f /driver/check.cjs ]; then
+        busybox mkdir -p /dev/shm
+        busybox mount -t tmpfs -o mode=1777,size=128m tmpfs /dev/shm
+    fi
     exec /usr/bin/python3 -I -S -B /stack.py
 fi
 write_state() {
@@ -84,7 +88,7 @@ _TIMEOUT = 90
 
 
 def _prepare(root: Path, kernel: Path, expected: str, inputs: tuple[bytes, bytes] | None = None,
-             *, stack_a: bool = False) -> str:
+             *, stack_a: bool = False, browser: bool = False) -> str:
     if not re.fullmatch("[a-f0-9]{64}", expected) or not kernel.is_file():
         raise ValueError("A trusted kernel and a full lowercase SHA-256 are required")
     if not 0 < kernel.stat().st_size <= 128 * 1024 * 1024:
@@ -104,6 +108,9 @@ def _prepare(root: Path, kernel: Path, expected: str, inputs: tuple[bytes, bytes
     if stack_a:
         from .vm_stack import stage
         stage(tree)
+        if browser:
+            from .vm_browser import stage as stage_browser
+            stage_browser(tree)
     elif inputs:
         from .vm_review import stage
         stage(tree, inputs)
@@ -114,20 +121,22 @@ def _prepare(root: Path, kernel: Path, expected: str, inputs: tuple[bytes, bytes
         os.utime(tree / name, (0, 0))
     with (root / "initrd").open("xb") as out:
         subprocess.run(["cpio", "--quiet", "-0", "-o", "-H", "newc", "--reproducible", "--owner=0:0"],
-                       cwd=tree, env=_ENV, input=files, stdout=out, timeout=10, check=True)
+                       cwd=tree, env=_ENV, input=files, stdout=out, timeout=30, check=True)
     if stack_a:
         from .vm_stack import create_disk
         create_disk(root)
     else:
         subprocess.run(["qemu-img", "create", "-q", "-f", "qcow2", "state.qcow2", "16M"],
                        cwd=root, env=_ENV, stdin=subprocess.DEVNULL, timeout=10, check=True)
-    return hashlib.sha256((root / "initrd").read_bytes()).hexdigest()
+    with (root / "initrd").open("rb") as archive:
+        return hashlib.file_digest(archive, "sha256").hexdigest()
 
 
-def _command(console_fd: int) -> list[str]:
+def _command(console_fd: int, *, browser: bool = False) -> list[str]:
     return [
         "qemu-system-x86_64", "-no-user-config", "-nodefaults", "-display", "none",
-        "-machine", "pc,accel=tcg", "-cpu", "max", "-smp", "1", "-m", "512M",
+        "-machine", "pc,accel=tcg", "-cpu", "max", "-smp", "2" if browser else "1",
+        "-m", "2048M" if browser else "512M",
         "-nic", "none", "-no-reboot", "-monitor", "none", "-qmp", "stdio",
         "-sandbox", "on,obsolete=deny,elevateprivileges=deny,spawn=deny,resourcecontrol=deny",
         "-kernel", "kernel", "-initrd", "initrd",
@@ -163,6 +172,8 @@ def _expect(lines: _Lines, phase: str, boot: str | None = None) -> str:
     while True:
         line = lines.read()
         if line.startswith(b"STACK_ERROR"):
+            if re.fullmatch(rb"STACK_ERROR browser (launch|driver|context|sign-in|before|control-reload|edit|reload|observations)", line):
+                raise RuntimeError(f"Browser unverified at {phase}/{line.split()[-1].decode()}")
             raise RuntimeError(f"Stack A failed at {phase}")
         if b"Kernel panic" in line:
             raise RuntimeError("Guest failed to start or exited unexpectedly")
@@ -177,8 +188,8 @@ def _expect(lines: _Lines, phase: str, boot: str | None = None) -> str:
 
 
 def _exercise(process, console: socket.socket, inputs: tuple[bytes, bytes] | None = None,
-              *, stack_a: bool = False) -> dict:
-    deadline = time.monotonic() + _TIMEOUT
+              *, stack_a: bool = False, browser: bool = False) -> dict:
+    deadline = time.monotonic() + (540 if browser else _TIMEOUT)
     monitor = _Lines(process.stdout.fileno(), deadline)
     serial = _Lines(console.fileno(), deadline)
     hello = json.loads(monitor.read())
@@ -213,7 +224,7 @@ def _exercise(process, console: socket.socket, inputs: tuple[bytes, bytes] | Non
         identity = _expect(serial, phase, boot)
         if stack_a:
             from .vm_stack import check_response
-            workflow.append(check_response(serial.read(), phase, workflow))
+            workflow.append(check_response(serial.read(), phase, workflow, browser=browser))
         elif inputs:
             from .vm_review import check_response
             result = check_response(serial.read(), phase, inputs)
@@ -242,7 +253,9 @@ def _exercise(process, console: socket.socket, inputs: tuple[bytes, bytes] | Non
             **({"reviews": reviews} if inputs else {})}
 
 
-def check_vm(kernel: Path, expected_sha256: str, *, review: bool = False, stack_a: bool = False) -> dict:
+def check_vm(kernel: Path, expected_sha256: str, *, review: bool = False, stack_a: bool = False,
+             browser: bool = False) -> dict:
+    stack_a = stack_a or browser
     if stack_a and review:
         raise ValueError("Choose either Stack A or report review")
     start = time.monotonic()
@@ -252,16 +265,16 @@ def check_vm(kernel: Path, expected_sha256: str, *, review: bool = False, stack_
         inputs = fixture()
     with tempfile.TemporaryDirectory(prefix="vsai-vm-") as tmp:
         root = Path(tmp)
-        initrd_sha256 = _prepare(root, kernel, expected_sha256, inputs, stack_a=stack_a)
+        initrd_sha256 = _prepare(root, kernel, expected_sha256, inputs, stack_a=stack_a, browser=browser)
         # Only an anonymous local socket pair, without a listening port or filesystem path.
         host, guest = socket.socketpair(socket.AF_UNIX)
         with host, guest, subprocess.Popen(
-            _command(guest.fileno()), cwd=root, env=_ENV, stdin=subprocess.PIPE,
+            _command(guest.fileno(), browser=browser), cwd=root, env=_ENV, stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, bufsize=0, pass_fds=(guest.fileno(),),
         ) as process:
             guest.close()
             try:
-                result = _exercise(process, host, inputs, stack_a=stack_a)
+                result = _exercise(process, host, inputs, stack_a=stack_a, browser=browser)
             finally:
                 if process.poll() is None:
                     process.kill()
@@ -269,6 +282,9 @@ def check_vm(kernel: Path, expected_sha256: str, *, review: bool = False, stack_
         if stack_a:
             from .vm_stack import inspect_disk
             inspect_disk(root, result["workflow"])
+            if browser:
+                from .vm_browser import verify_build
+                result["frontend_sha256"] = verify_build(root / "guest", result["workflow"])
         else:
             subprocess.run(["qemu-img", "dd", "-f", "qcow2", "if=state.qcow2", "of=sector",
                             "bs=512", "count=9" if inputs else "count=1"], cwd=root, env=_ENV, stdin=subprocess.DEVNULL,
@@ -287,10 +303,11 @@ def main() -> int:
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--review", action="store_true", help="Check a synthetic report with the dashboard reader")
     mode.add_argument("--stack-a", action="store_true", help="Run and restore a normal Stack A edit twice")
+    mode.add_argument("--browser", action="store_true", help="Run the Stack A edit through React and Chromium inside the VM")
     args = parser.parse_args()
     start = time.monotonic()
     try:
-        result = check_vm(args.kernel, args.sha256, review=args.review, stack_a=args.stack_a)
+        result = check_vm(args.kernel, args.sha256, review=args.review, stack_a=args.stack_a, browser=args.browser)
         print(json.dumps(result, indent=2, ensure_ascii=False))
     except (ValueError, RuntimeError, OSError, subprocess.SubprocessError, KeyError, ImportError) as exc:
         print(f"VM check incomplete after {time.monotonic()-start:.2f}s: {exc}", file=sys.stderr)

@@ -1,0 +1,94 @@
+// Runs only inside the disposable Linux guest, as an unprivileged user.
+const fs = require('node:fs');
+const { chromium } = require('./package');
+
+let step = 'launch';
+async function exercise({port, phase, item, role, passcode}) {
+  const origin = 'http://127.0.0.1:' + port;
+  const browser = await chromium.launch({
+    executablePath: '/chrome/chrome-headless-shell', chromiumSandbox: true,
+    timeout: 90000, args: ['--disable-gpu', '--disable-dev-shm-usage'],
+  });
+  try {
+    step = 'context';
+    const context = await browser.newContext({serviceWorkers: 'block'});
+    context.setDefaultTimeout(35000);
+    const page = await context.newPage();
+    let seq = 0, blocked = 0, failed = 0;
+    const pending = [], ui = [];
+    await context.route('**/*', route => {
+      const request = route.request();
+      const url = new URL(request.url());
+      if (url.origin !== origin || url.search) {
+        blocked++;
+        return route.abort();
+      }
+      if (!url.pathname.startsWith('/api/')) return route.continue();
+      const headers = {...request.headers(), 'x-request-id': phase + '-' + (++seq)};
+      return route.continue({headers});
+    });
+    page.on('pageerror', () => { failed++; });
+    page.on('requestfailed', () => { failed++; });
+    page.on('response', response => {
+      const path = new URL(response.url()).pathname;
+      if (!path.startsWith('/api/')) return;
+      pending.push((async () => {
+        const data = await response.json();
+        let status = null;
+        if (path === '/api/work-items') {
+          const matches = data.items.filter(row => row.item_id === item);
+          if (matches.length !== 1) throw Error('item count');
+          status = matches[0].status;
+        } else if (response.request().method() === 'PATCH') {
+          if (data.item.item_id !== item) throw Error('item id');
+          status = data.item.status;
+        }
+        return [response.headers()['x-request-id'], response.request().method(), path, response.status(), status];
+      })().catch(() => { failed++; return null; }));
+    });
+    const element = id => page.getByTestId(id);
+    const row = element('workitem-row-' + item);
+    async function observe(expected) {
+      const status = row.getByTestId('workitem-status-' + item);
+      const value = status.getByTestId('workitem-status-value');
+      await value.filter({hasText: expected}).waitFor();
+      const button = row.getByTestId('btn-status-' + item + '-' + expected);
+      if (!await value.isVisible() || !await button.isVisible() || !await button.isDisabled())
+        throw Error('missing state');
+      ui.push([await value.innerText(), await status.getAttribute('data-workitem-status')]);
+    }
+    step = 'sign-in';
+    await page.goto(origin + '/login');
+    await element('input-role-id').fill(role);
+    await element('input-passcode').fill(passcode);
+    await element('btn-login').click();
+    await element('page-dashboard').waitFor();
+    step = 'before';
+    await element('nav-work-items').click();
+    await observe('open');
+    step = 'control-reload';
+    await page.reload();
+    await observe('open');
+    step = 'edit';
+    await row.getByTestId('btn-status-' + item + '-in_progress').click();
+    await observe('in_progress');
+    step = 'reload';
+    await page.reload();
+    await observe('in_progress');
+    step = 'observations';
+    const responses = await Promise.all(pending);
+    if (blocked || failed || seq !== responses.length || await element('error-banner').count())
+      throw Error('incomplete');
+    return {ui, responses, version: browser.version()};
+  } finally {
+    await browser.close();
+  }
+}
+
+exercise(JSON.parse(fs.readFileSync(0, 'utf8'))).then(result => {
+  console.log(JSON.stringify(result));
+}).catch(error => {
+  // Only a fixed progress label may leave the driver on error.
+  console.log(JSON.stringify({error: step}));
+  process.exitCode = 1;
+});

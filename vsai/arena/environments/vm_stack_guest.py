@@ -10,11 +10,27 @@ import os
 from pathlib import Path
 import socket
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
 
 _DB = Path("/state/app.db")
+
+
+def browser_workflow(port, phase, item_id, user):
+    payload = dict(port=port, phase=phase, item=item_id, role=user["role_id"], passcode=user["passcode"])
+    completed = subprocess.run(
+        ["/driver/node", "/driver/check.cjs"], user=65534, group=65534, extra_groups=[],
+        env={"HOME": "/tmp", "PATH": "/bin", "LANG": "C.UTF-8"}, cwd="/tmp",
+        input=json.dumps(payload).encode(), capture_output=True, timeout=210,
+    )
+    if completed.returncode:
+        error = json.loads(completed.stdout).get("error") if completed.stdout else "driver"
+        if error in ("launch", "driver", "context", "sign-in", "before", "control-reload", "edit", "reload", "observations"):
+            print("STACK_ERROR browser", error, flush=True)
+        raise RuntimeError("Browser workflow failed")
+    return json.loads(completed.stdout)
 
 
 def workflow(port, phase, item_id, user, cookie_name):
@@ -63,7 +79,9 @@ def main():
             "SELECT item_id,owner_role_id FROM work_items WHERE status='open' AND scope='private_owner' "
             "ORDER BY item_id LIMIT 1").fetchone()
     user = next(u for u in SYNTHETIC_USERS if u["role_id"] == owner)
-    app = create_stack_a_fastapi_app(db_path=str(_DB))
+    browser = Path("/driver/check.cjs").is_file()
+    _DB.parent.chmod(0o700)
+    app = create_stack_a_fastapi_app(db_path=str(_DB), frontend_dist_dir="/ui" if browser else None)
     config = uvicorn.Config(app, loop="asyncio", http="h11", ws="none", log_config=None,
                             access_log=False, proxy_headers=False)
     server = uvicorn.Server(config)
@@ -86,12 +104,17 @@ def main():
             if sorted(os.listdir("/sys/class/net")) != ["lo"] or not thread.is_alive():
                 raise RuntimeError("Guest state unavailable")
             responses = []
+            result = {}
             if phase in ("change", "repeat"):
-                responses = workflow(port, phase, item_id, user, SESSION_COOKIE_NAME)
+                if browser:
+                    result = browser_workflow(port, phase, item_id, user)
+                    responses = result.pop("responses")
+                else:
+                    responses = workflow(port, phase, item_id, user, SESSION_COOKIE_NAME)
                 memory = "MODIFIED"
                 marker.write_text(memory)
             os.sync()
-            result = dict(item=item_id, responses=responses, sha256=hashlib.sha256(_DB.read_bytes()).hexdigest())
+            result = dict(item=item_id, responses=responses, sha256=hashlib.sha256(_DB.read_bytes()).hexdigest(), **result)
             print("VSAI", phase, boot, "lo", memory, marker.read_text())
             print("STACK", json.dumps(result, separators=(",", ":")), flush=True)
             phase = input()
