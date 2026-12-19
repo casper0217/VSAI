@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import os
 import resource
-import sqlite3
 import statistics
 import time
 import uuid
@@ -27,6 +26,9 @@ from vsai.arena.environments.stack_a.common_runtime import (
 )
 from vsai.arena.environments.stack_a.database import SYNTHETIC_USERS
 from vsai.arena.environments.stack_a.lifecycle import DEFAULT_STACK_A_FRONTEND_DIST, StackALifecycleManager
+from vsai.arena.environments.stack_a.workflow_status import (
+    EXPECTED, LABELS, STATES, assess_updates, read_status, update_failures,
+)
 from vsai.arena.environments.stack_contracts import DEFAULT_V43_STACK_CATALOG
 from vsai.web.collectors import HttpxObservationCollector, PlaywrightObservationCollector
 from vsai.web.observation_export import write_protected_run
@@ -105,20 +107,9 @@ def _dir_size_bytes(path: Path) -> int:
     return sum(p.stat().st_size for p in path.rglob("*") if p.is_file())
 
 
-def _read_workitem_status_from_sqlite(db_path: str, title: str) -> str | None:
-    conn = sqlite3.connect(db_path)
-    try:
-        row = conn.execute(
-            "SELECT status FROM work_items WHERE title = ? ORDER BY item_id DESC LIMIT 1",
-            (title,),
-        ).fetchone()
-        return str(row[0]) if row else None
-    finally:
-        conn.close()
-
-
 def _run_multi_role_httpx_normal_workflows(
     base_url: str,
+    sqlite_db_path: str,
     target_app_id: str,
     policy_version: str,
 ) -> tuple[dict[str, Any], list[NormalizedObservationBundle]]:
@@ -127,6 +118,7 @@ def _run_multi_role_httpx_normal_workflows(
     bundles: list[NormalizedObservationBundle] = []
     checks: dict[str, bool] = {}
     created_ids: dict[str, int] = {}
+    update_states: dict[str, dict[str, str | None]] = {}
 
     # 1) syn_alice (member, team_alpha)
     with httpx.Client(follow_redirects=True, timeout=5.0) as c_alice:
@@ -196,10 +188,12 @@ def _run_multi_role_httpx_normal_workflows(
         checks["alice_create_team_201"] = r_team.status_code == 201
         created_ids["alice_team"] = int(r_team.json()["item"]["item_id"])
 
+        update_states["private"] = {"before": read_status(sqlite_db_path, created_ids["alice_private"])}
         r_upd = _req(
             c_alice, collector_a, "PATCH", f"/api/work-items/{created_ids['alice_private']}", "syn_alice", "syn_alice",
             {"status": "in_progress"},
         )
+        update_states["private"]["after"] = read_status(sqlite_db_path, created_ids["alice_private"])
         checks["alice_update_own_200"] = r_upd.status_code == 200 and r_upd.json()["item"]["status"] == "in_progress"
 
         r_notices = _req(c_alice, collector_a, "GET", "/api/notices", "syn_alice", "syn_alice")
@@ -255,7 +249,9 @@ def _run_multi_role_httpx_normal_workflows(
                 {"method": "POST", "url": f"{base_url}/api/auth/logout", "actor_role_id": "syn_carol"},
             ],
         )
+        update_states["team"] = {"before": read_status(sqlite_db_path, created_ids["alice_team"])}
         c_bundle = col_c.collect(target_app_id=target_app_id, actor_role_id="syn_carol", entry_url=f"{base_url}/api/health")
+        update_states["team"]["after"] = read_status(sqlite_db_path, created_ids["alice_team"])
         bundles.append(c_bundle)
         c_codes = [e.response.final_status_code for e in c_bundle.network_events]
         checks["carol_lead_update_team_item_200"] = c_codes[1] == 200
@@ -303,14 +299,16 @@ def _run_multi_role_httpx_normal_workflows(
         "required_check_summary": http_eval,
         "all_passed": http_eval["all_passed"],
         "created_ids": created_ids,
+        "update_states": update_states,
     }, bundles
 
 
-def _read_dedicated_workitem_status(page: Any, title: str) -> str:
-    """버튼 텍스트를 배제하고 오직 전용 상태 표시 요소([data-testid='workitem-status-value'])만 읽는다(P0-1)."""
-    row = page.locator("li", has_text=title).first
-    badge = row.locator("[data-testid='workitem-status-value']").first
-    return (badge.text_content() or "").strip()
+def _read_dedicated_workitem_status(page: Any, item_id: int) -> str | None:
+    badge = page.get_by_test_id(f"workitem-row-{item_id}").get_by_test_id("workitem-status-value")
+    if badge.count() != 1:
+        return None
+    value = (badge.text_content() or "").strip()
+    return value if value in STATES else None
 
 
 def _run_playwright_react_spa_workflow(
@@ -322,10 +320,13 @@ def _run_playwright_react_spa_workflow(
     """실제 Chromium(Playwright)으로 React+TypeScript 다중 페이지 SPA 정상 업무 + 부정 대조군 실행(P0-1)."""
     creds = {u["role_id"]: u["passcode"] for u in SYNTHETIC_USERS}
     ui_checks: dict[str, bool] = {}
+    item_id: int | None = None
     status_trace: dict[str, str | None] = {}
     task_title = "Browser SPA Persisted Task"
 
     def _workflow(page: Any, entry_url: str, snapshot_cb: Any) -> None:
+        from playwright.sync_api import TimeoutError as PlaywrightTimeout
+        nonlocal item_id
         # 1) 비인증 접속 -> /login 리다이렉트 확인
         page.goto(entry_url, wait_until="networkidle")
         page.wait_for_selector("[data-testid='page-login']", timeout=5000)
@@ -348,24 +349,30 @@ def _run_playwright_react_spa_workflow(
         page.fill("[data-testid='input-workitem-title']", task_title)
         page.fill("[data-testid='input-workitem-description']", "Created via React+TS frontend")
         page.select_option("[data-testid='select-workitem-scope']", "team_shared")
-        page.click("[data-testid='btn-create-workitem']")
-        page.wait_for_selector(f"text={task_title}", timeout=5000)
+        with page.expect_response(lambda r: r.request.method == "POST" and r.url == base_url + "/api/work-items",
+                                  timeout=5000) as created:
+            page.click("[data-testid='btn-create-workitem']")
+        item_id = created.value.json()["item"]["item_id"]
+        if type(item_id) is not int or item_id <= 0:
+            raise ValueError("Invalid created work item identity")
+        created_li = page.get_by_test_id(f"workitem-row-{item_id}")
+        created_li.get_by_text(task_title, exact=True).wait_for(timeout=5000)
         ui_checks["spa_create_work_item_visible"] = True
 
-        initial_status = _read_dedicated_workitem_status(page, task_title)
+        initial_status = _read_dedicated_workitem_status(page, item_id)
         status_trace["after_create_ui"] = initial_status
-        status_trace["after_create_sqlite"] = _read_workitem_status_from_sqlite(sqlite_db_path, task_title)
+        status_trace["after_create_sqlite"] = read_status(sqlite_db_path, item_id)
         ui_checks["spa_initial_status_is_open_not_in_progress"] = (
             initial_status == "open" and status_trace["after_create_sqlite"] == "open"
         )
-        snapshot_cb("work_items_created", "authenticated", "new_work_item_status_open_verified")
+        snapshot_cb("work_items_created", "authenticated", "work_item_initial_status_observed")
 
         # 4) [P0-1 부정 대조군] 상태 변경 없이 새로고침 -> 전용 상태 요소가 여전히 open 유지 확인
         page.reload(wait_until="networkidle")
-        page.wait_for_selector(f"text={task_title}", timeout=5000)
-        unchanged_status = _read_dedicated_workitem_status(page, task_title)
+        created_li.get_by_text(task_title, exact=True).wait_for(timeout=5000)
+        unchanged_status = _read_dedicated_workitem_status(page, item_id)
         status_trace["unchanged_reload_ui"] = unchanged_status
-        status_trace["unchanged_reload_sqlite"] = _read_workitem_status_from_sqlite(sqlite_db_path, task_title)
+        status_trace["unchanged_reload_sqlite"] = read_status(sqlite_db_path, item_id)
         ui_checks["spa_negative_control_unchanged_reload_stays_open"] = (
             unchanged_status == "open"
             and unchanged_status != "in_progress"
@@ -373,23 +380,20 @@ def _run_playwright_react_spa_workflow(
         )
 
         # 5) 실제 상태 변경(open -> in_progress) + 고정 시간 대기 대신 실제 상태 충족 조건 대기
-        created_li = page.locator("li", has_text=task_title).first
-        created_li.locator("button", has_text="Mark in_progress").click()
-        page.wait_for_function(
-            """(title) => {
-                const rows = Array.from(document.querySelectorAll('li'));
-                const target = rows.find((r) => (r.textContent || '').includes(title));
-                if (!target) return false;
-                const badge = target.querySelector("[data-testid='workitem-status-value']");
-                return badge && (badge.textContent || '').trim() === 'in_progress';
-            }""",
-            arg=task_title,
-            timeout=5000,
-        )
-        updated_status = _read_dedicated_workitem_status(page, task_title)
+        with page.expect_response(lambda r: r.request.method == "PATCH"
+                                  and r.url == f"{base_url}/api/work-items/{item_id}", timeout=5000):
+            created_li.locator("button", has_text="Mark in_progress").click()
+        status_trace["after_update_sqlite"] = read_status(sqlite_db_path, item_id)
+        # Only a missing state transition is a measured failure. Navigation/transport errors still propagate.
+        try:
+            created_li.get_by_test_id("workitem-status-value").filter(has_text="in_progress").wait_for(timeout=5000)
+            transitioned = True
+        except PlaywrightTimeout:
+            transitioned = False
+        updated_status = _read_dedicated_workitem_status(page, item_id)
         status_trace["after_update_ui"] = updated_status
         ui_checks["spa_status_changed_open_to_in_progress"] = (
-            initial_status == "open" and updated_status == "in_progress" and initial_status != updated_status
+            transitioned and initial_status == "open" and updated_status == "in_progress"
         )
 
         # 6) /notices 및 /profile 페이지 이동
@@ -408,16 +412,21 @@ def _run_playwright_react_spa_workflow(
         page.reload(wait_until="networkidle")
         page.wait_for_selector("[data-testid='page-profile']", timeout=5000)
         page.click("[data-testid='nav-work-items']")
-        page.wait_for_selector(f"text={task_title}", timeout=5000)
-        persisted_ui_status = _read_dedicated_workitem_status(page, task_title)
-        persisted_db_status = _read_workitem_status_from_sqlite(sqlite_db_path, task_title)
+        page.get_by_test_id("page-work-items").wait_for(timeout=5000)
+        try:
+            created_li.wait_for(timeout=5000)
+        except PlaywrightTimeout:
+            persisted_ui_status = None
+        else:
+            persisted_ui_status = _read_dedicated_workitem_status(page, item_id)
+        persisted_db_status = read_status(sqlite_db_path, item_id)
         status_trace["after_update_reload_ui"] = persisted_ui_status
         status_trace["after_update_reload_sqlite"] = persisted_db_status
         ui_checks["spa_state_persisted_after_reload"] = persisted_ui_status == "in_progress"
         ui_checks["spa_ui_matches_sqlite_persisted_status"] = (
             persisted_ui_status == "in_progress" and persisted_db_status == "in_progress"
         )
-        snapshot_cb("work_items_after_reload", "authenticated", "persisted_item_verified_after_full_reload")
+        snapshot_cb("work_items_after_reload", "authenticated", "work_item_observed_after_full_reload")
 
         # 8) 로그아웃 -> /login 복귀 확인
         page.click("[data-testid='btn-logout']")
@@ -444,6 +453,7 @@ def _run_playwright_react_spa_workflow(
         "elapsed_ms": round(elapsed_ms, 2),
         "checks": ui_checks,
         "status_trace": status_trace,
+        "item_id": item_id,
         "required_check_summary": eval_res,
         "all_passed": eval_res["all_passed"],
         "network_events_count": len(bundle.network_events),
@@ -494,6 +504,7 @@ def _execute_normal_pilot(run: ReportRun, seed: int, alt_seed: int) -> dict[str,
         t_hx0 = time.perf_counter()
         httpx_summary, httpx_bundles = _run_multi_role_httpx_normal_workflows(
             handle.backend_base_url,
+            handle.sqlite_db_path,
             blueprint.blueprint_id,
             handle.policy_version,
         )
@@ -521,6 +532,11 @@ def _execute_normal_pilot(run: ReportRun, seed: int, alt_seed: int) -> dict[str,
         final_logical_state = mgr.get_current_logical_db_state(handle)
         db_size_after_workflows = Path(handle.sqlite_db_path).stat().st_size
 
+        for kind in ("private", "team"):
+            item = httpx_summary["created_ids"][f"alice_{kind}"]
+            httpx_summary["update_states"][kind]["before_reset"] = read_status(handle.sqlite_db_path, item)
+        pw_summary["status_trace"]["before_reset_sqlite"] = read_status(handle.sqlite_db_path, pw_summary["item_id"])
+        outcomes = assess_updates(httpx_summary, pw_summary, all_bundles)
         t_rst0 = time.perf_counter()
         handle_same = mgr.reset_state(handle, seed=seed)
         reset1_ms = (time.perf_counter() - t_rst0) * 1000.0
@@ -620,6 +636,11 @@ def _execute_normal_pilot(run: ReportRun, seed: int, alt_seed: int) -> dict[str,
         expected_trace_keys=REQUIRED_DOMAIN1_TRACE_KEYS,
     )
 
+    failures = update_failures(outcomes)
+    verification_gate["gates"]["work_item_status_matches"] = not failures
+    verification_gate["failed_gates"].extend(failures)
+    verification_gate["overall_passed"] = not verification_gate["failed_gates"]
+
     result: dict[str, Any] = {
         "run_id": effective_run_id,
         "generated_at_utc": utc_now(),
@@ -637,7 +658,8 @@ def _execute_normal_pilot(run: ReportRun, seed: int, alt_seed: int) -> dict[str,
         "normal_business_completeness": {
             "httpx_multi_role": httpx_summary,
             "playwright_react_spa": pw_summary,
-            "overall_passed": bool(httpx_summary["all_passed"] and pw_summary["all_passed"]),
+            "work_item_updates": outcomes,
+            "overall_passed": bool(httpx_summary["all_passed"] and pw_summary["all_passed"] and not failures),
         },
         "data_contract_consistency": {
             "bundles_count": len(all_bundles),
@@ -689,6 +711,16 @@ def _execute_normal_pilot(run: ReportRun, seed: int, alt_seed: int) -> dict[str,
     }
 
     cs = audit_corr["summary"]
+    display = {"matched": "일치", "mismatch": "불일치", "unverified": "확인 불가"}
+    trace = pw_summary["status_trace"]
+    update_rows = []
+    for key, expected in EXPECTED.items():
+        if key == "browser":
+            states = [trace[k] for k in ("unchanged_reload_sqlite", "after_update_sqlite", "before_reset_sqlite")]
+        else:
+            states = [httpx_summary["update_states"][key][k] for k in ("before", "after", "before_reset")]
+        before, after, final = (state or "미확인" for state in states)
+        update_rows.append(f"| {LABELS[key]} | {expected} | {before} | {after} | {final} | {display[outcomes[key]]} |")
     report_lines = [
         f"# VSAI v4.3 Stack A 도메인 1 정상 업무 합성 웹 앱 실측 보고서 ({effective_run_id})",
         "",
@@ -709,6 +741,12 @@ def _execute_normal_pilot(run: ReportRun, seed: int, alt_seed: int) -> dict[str,
         f"5xx {cs['browser_business_api_5xx_count']}건",
         f"- **브라우저 콘솔과 페이지:** {format_browser_health(pw_summary.get('browser_health'))}",
         f"  - 상태 추적(전용 배지 vs SQLite): 생성 `{pw_summary['status_trace']['after_create_ui']}`/`{pw_summary['status_trace']['after_create_sqlite']}` → 미변경 새로고침 `{pw_summary['status_trace']['unchanged_reload_ui']}`/`{pw_summary['status_trace']['unchanged_reload_sqlite']}` → 변경 후 새로고침 `{pw_summary['status_trace']['after_update_reload_ui']}`/`{pw_summary['status_trace']['after_update_reload_sqlite']}`",
+        "",
+        "### 업무 상태 변경과 SQLite 대조",
+        "",
+        "| 대상 | 기대 상태 | 변경 전 | 변경 후 | 초기화 직전 | 판정 |",
+        "| --- | --- | --- | --- | --- | --- |",
+        *update_rows,
         "",
         "## 3. 데이터 계약 정합성 및 감사 대조 (P0-2 · P1-2)",
         f"- **관측 보호 감사:** `{all_bundles_protected}` ({len(bundle_audits)}/{len(bundle_audits)} 번들 통과, 이슈 0건)",
@@ -741,6 +779,7 @@ def main() -> int:
         "overall_passed": result["overall_passed"],
         "business_passed": result["normal_business_completeness"]["overall_passed"],
         "failed_gates": result["verification_gate"]["failed_gates"],
+        "work_item_updates": result["normal_business_completeness"].get("work_item_updates"),
         "browser_api": result["normal_business_completeness"].get("playwright_react_spa", {}).get("browser_api"),
         "all_bundles_protected": result["data_contract_consistency"]["all_bundles_protected"],
         "reset_reproducible": result["reset_reproducibility"]["reset_matches_initial_deterministically"],

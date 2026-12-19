@@ -109,7 +109,15 @@ def _facts(layout: ReportFormat, result: dict) -> tuple[str, int]:
         facts += f" 전체 업무 API 5xx {_count(data, 'business_api_5xx_count')}건입니다."
     else:
         facts += " 저장 당시에는 업무 API 5xx를 검사하지 않았습니다."
-    browser = result.get("normal_business_completeness", {}).get("playwright_react_spa", {})
+    business = result.get("normal_business_completeness", {})
+    updates = business.get("work_item_updates")
+    if updates is not None:
+        results = list(updates.values())
+        facts += (f" 업무 상태 변경 {len(results)}건 중 일치 {results.count('matched')}건, "
+                  f"불일치 {results.count('mismatch')}건, 확인 불가 {results.count('unverified')}건입니다.")
+    elif "httpx_multi_role" in business:
+        facts += " 저장 당시 HTTP 업무 변경의 SQLite 반영 여부는 별도로 확인하지 않았습니다."
+    browser = business.get("playwright_react_spa", {})
     if browser.get("browser_api") is not None:
         facts += " " + BrowserApiCounts.model_validate(browser["browser_api"]).describe() + "입니다."
     elif browser:

@@ -222,6 +222,24 @@ def verify_local(result: dict, raw: list, audit: dict) -> None:
     _require([reason for reason in gate["failed_gates"] if reason.startswith("browser_api_")] == expected)
     if attempts is not None:
         _require(gates["browser_api_complete"] is (not expected))
+    business_result = result.get("normal_business_completeness", {})
+    http = business_result.get("httpx_multi_role", {})
+    if ("work_item_updates" in business_result or "work_item_status_matches" in gates
+            or "update_states" in http or "before_reset_sqlite" in workflow.get("status_trace", {})):
+        # This contract belongs only to the local Stack A report, never HAR imports.
+        from vsai.arena.environments.stack_a.workflow_status import assess_updates, update_failures
+
+        outcomes = assess_updates(http, workflow, bundles)
+        _require(_same(business_result["work_item_updates"], outcomes))
+        failures = update_failures(outcomes)
+        _require(gates["work_item_status_matches"] is (not failures))
+        _require([f for f in gate["failed_gates"] if f.startswith("work_item_status_")] == failures)
+        for part in (http, workflow):
+            checks = part["checks"]
+            _require(isinstance(checks, dict) and checks and all(type(v) is bool for v in checks.values()))
+            _require(part["all_passed"] is all(checks.values()))
+        _require(business_result["overall_passed"] is (http["all_passed"] and workflow["all_passed"] and not failures))
+        _require(gates["required_business_checks_passed"] is (http["all_passed"] and workflow["all_passed"]))
     passed = all(gates.values())
     _require(not (passed and business_5xx))
     if passed:
