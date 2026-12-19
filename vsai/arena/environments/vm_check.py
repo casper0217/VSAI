@@ -172,8 +172,10 @@ def _expect(lines: _Lines, phase: str, boot: str | None = None) -> str:
     while True:
         line = lines.read()
         if line.startswith(b"STACK_ERROR"):
-            if re.fullmatch(rb"STACK_ERROR browser (launch|driver|context|sign-in|before|control-reload|edit|reload|observations)", line):
-                raise RuntimeError(f"Browser unverified at {phase}/{line.split()[-1].decode()}")
+            if re.fullmatch(rb"STACK_ERROR browser (launch|driver|context|load|form|sign-in|dashboard|before|"
+                            rb"control-reload|edit|reload|observations)( [1-5][0-9]{2}){0,13}", line):
+                _, _, step, *codes = line.decode().split()
+                raise RuntimeError(f"Browser unverified at {phase}/{step}, HTTP {codes}")
             raise RuntimeError(f"Stack A failed at {phase}")
         if b"Kernel panic" in line:
             raise RuntimeError("Guest failed to start or exited unexpectedly")

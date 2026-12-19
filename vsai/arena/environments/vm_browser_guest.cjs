@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const { chromium } = require('./package');
 
 let step = 'launch';
+const codes = [];
 async function exercise({port, phase, item, role, passcode}) {
   const origin = 'http://127.0.0.1:' + port;
   const browser = await chromium.launch({
@@ -32,6 +33,7 @@ async function exercise({port, phase, item, role, passcode}) {
     page.on('response', response => {
       const path = new URL(response.url()).pathname;
       if (!path.startsWith('/api/')) return;
+      codes.push(response.status());
       pending.push((async () => {
         const data = await response.json();
         let status = null;
@@ -57,12 +59,23 @@ async function exercise({port, phase, item, role, passcode}) {
         throw Error('missing state');
       ui.push([await value.innerText(), await status.getAttribute('data-workitem-status')]);
     }
-    step = 'sign-in';
+    step = 'load';
     await page.goto(origin + '/login');
+    step = 'form';
+    await element('page-login').waitFor();
     await element('input-role-id').fill(role);
     await element('input-passcode').fill(passcode);
-    await element('btn-login').click();
-    await element('page-dashboard').waitFor();
+    if (await element('input-role-id').inputValue() !== role ||
+        await element('input-passcode').inputValue() !== passcode) throw Error('form');
+    step = 'sign-in';
+    const [login] = await Promise.all([
+      page.waitForResponse(r => r.url() === origin + '/api/auth/login'),
+      element('btn-login').click(),
+    ]);
+    if (login.status() !== 200) throw Error('login');
+    step = 'dashboard';
+    await element('page-dashboard').or(element('error-banner')).first().waitFor();
+    if (!await element('page-dashboard').isVisible()) throw Error('dashboard');
     step = 'before';
     await element('nav-work-items').click();
     await observe('open');
@@ -89,6 +102,6 @@ exercise(JSON.parse(fs.readFileSync(0, 'utf8'))).then(result => {
   console.log(JSON.stringify(result));
 }).catch(error => {
   // Only a fixed progress label may leave the driver on error.
-  console.log(JSON.stringify({error: step}));
+  console.log(JSON.stringify({error: step, codes: codes.slice(0, 13)}));
   process.exitCode = 1;
 });

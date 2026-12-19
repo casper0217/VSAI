@@ -140,3 +140,16 @@ def test_only_referenced_frontend_bundle_is_copied(tmp_path):
     records[-1]["version"] = "101.0.0.0"
     with pytest.raises(ValueError, match="Chromium version"):
         browser.verify_build(tree, records)
+
+
+def test_failure_diagnostics_allow_only_stage_and_http_codes():
+    from unittest.mock import Mock
+
+    stream = Mock()
+    stream.read.return_value = b"STACK_ERROR browser dashboard 401 200 500"
+    with pytest.raises(RuntimeError, match="repeat/dashboard.*401.*200.*500"):
+        vm_check._expect(stream, "repeat")
+    stream.read.return_value = b"STACK_ERROR browser dashboard 401 private-marker"
+    with pytest.raises(RuntimeError, match="Stack A failed") as exc:
+        vm_check._expect(stream, "repeat")
+    assert "private-marker" not in str(exc.value)
