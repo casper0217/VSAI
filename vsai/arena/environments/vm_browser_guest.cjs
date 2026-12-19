@@ -36,7 +36,7 @@ async function exercise({port, phase, item, role, passcode}) {
     context.setDefaultTimeout(35000);
     const page = await context.newPage();
     let seq = 0, blocked = 0, failed = 0;
-    const pending = [], ui = [], pages = [];
+    const pending = [], responses = [], ui = [], pages = [];
     await context.route('**/*', route => {
       const request = route.request();
       const url = new URL(request.url());
@@ -54,7 +54,13 @@ async function exercise({port, phase, item, role, passcode}) {
       const path = new URL(response.url()).pathname;
       if (!path.startsWith('/api/')) return;
       codes.push(response.status());
-      pending.push((async () => {
+      pending.push(response);
+    });
+    // Read response bodies after the application has rendered, before navigation.
+    async function finishView(count) {
+      if (responses.length + pending.length !== count) throw Error('incomplete view');
+      for (const response of pending.splice(0)) {
+        const path = new URL(response.url()).pathname;
         const data = await response.json();
         let status = null;
         if (path === '/api/work-items') {
@@ -65,9 +71,9 @@ async function exercise({port, phase, item, role, passcode}) {
           if (data.item.item_id !== item) throw Error('item id');
           status = data.item.status;
         }
-        return [response.headers()['x-request-id'], response.request().method(), path, response.status(), status];
-      })().catch(() => { failed++; return null; }));
-    });
+        responses.push([response.headers()['x-request-id'], response.request().method(), path, response.status(), status]);
+      }
+    }
     const element = id => page.getByTestId(id);
     const row = element('workitem-row-' + item);
     async function observe(expected) {
@@ -100,36 +106,32 @@ async function exercise({port, phase, item, role, passcode}) {
     step = 'before';
     await element('nav-work-items').click();
     await observe('open');
-    async function reloadAndCheck(expected, priorCount) {
-      // Finish reading the previous view before tearing down its execution context.
-      step = 'before-reload';
-      if (pending.length !== priorCount || (await Promise.all(pending)).some(r => !r))
-        throw Error('incomplete view');
-      step = expected === 'open' ? 'control-reload' : 'reload';
+    async function changeView(action, expected, priorCount, edit = false) {
+      step = edit ? 'before-edit' : 'before-reload';
+      await finishView(priorCount);
+      step = edit ? 'edit' : expected === 'open' ? 'control-reload' : 'reload';
       const onResponse = path => page.waitForResponse(r => r.url() === origin + path);
-      // Attach before navigating so even a very fast response is counted.
-      const session = onResponse('/api/auth/me').catch(() => null);
+      // Attach before the UI action so even a very fast response is counted.
+      const first = onResponse(edit ? '/api/work-items/' + item : '/api/auth/me').catch(() => null);
       const lists = Promise.all([onResponse('/api/work-items'), onResponse('/api/notices')]).catch(() => null);
-      await page.reload();
-      step = 'reload-session';
-      const current = await session;
-      if (!current || current.status() !== 200 || await current.finished()) throw Error('incomplete session');
-      step = 'reload-lists';
+      await action();
+      step = edit ? 'edit-response' : 'reload-session';
+      const current = await first;
+      if (!current || current.status() !== 200 || await current.finished()) throw Error('incomplete response');
+      step = edit ? 'edit-lists' : 'reload-lists';
       const pair = await lists;
       if (!pair) throw Error('missing lists');
       for (const response of pair) {
         if (response.status() !== 200 || await response.finished()) throw Error('incomplete list');
       }
-      step = 'reload-ui';
+      step = edit ? 'edit-ui' : 'reload-ui';
       await observe(expected);
     }
-    await reloadAndCheck('open', 4);
-    step = 'edit';
-    await row.getByTestId('btn-status-' + item + '-in_progress').click();
-    await observe('in_progress');
-    await reloadAndCheck('in_progress', 10);
+    await changeView(() => page.reload(), 'open', 4);
+    await changeView(() => row.getByTestId('btn-status-' + item + '-in_progress').click(), 'in_progress', 7, true);
+    await changeView(() => page.reload(), 'in_progress', 10);
     step = 'observations';
-    const responses = await Promise.all(pending);
+    await finishView(13);
     if (blocked || failed || seq !== responses.length || await element('error-banner').count())
       throw Error('incomplete');
     return {ui, responses, version: browser.version(), pages};

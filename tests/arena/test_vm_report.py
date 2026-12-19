@@ -410,8 +410,11 @@ def test_malformed_page_evidence_is_held(tmp_path, change):
     assert b"private-marker" not in (folder / "vm_evidence.json").read_bytes()
 
 
-@pytest.mark.parametrize("stage", ["control-reload", "reload", "before-reload", "reload-session", "reload-lists", "reload-ui"])
-def test_interrupted_reload_preserves_only_the_verified_stage(tmp_path, stage):
+@pytest.mark.parametrize("stage", [
+    "control-reload", "reload", "before-reload", "reload-session", "reload-lists", "reload-ui",
+    "before-edit", "edit", "edit-response", "edit-lists", "edit-ui",
+])
+def test_interruption_preserves_only_the_verified_stage(tmp_path, stage):
     from unittest.mock import Mock
     from vsai.arena.environments.vm_check import _expect
 
@@ -422,5 +425,6 @@ def test_interrupted_reload_preserves_only_the_verified_stage(tmp_path, stage):
     raw = f"VM check incomplete after 12.34s: {error.value}\nprivate-marker".encode()
     folder, result = review(tmp_path, raw)
     assert result["reason"] == ("reload" if stage == "control-reload" else stage)
-    assert result["state"] == "interrupted" and "새로고침" in summarize_run(folder).facts
+    label = "업무 변경" if "edit" in stage else "새로고침"
+    assert result["state"] == "interrupted" and label in summarize_run(folder).facts
     assert all(b"private-marker" not in path.read_bytes() for path in folder.iterdir())

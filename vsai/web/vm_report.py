@@ -37,6 +37,11 @@ _REASONS = {
     "http": ("mismatch", "요청 번호, 응답 순서, 처리 결과 또는 대상 업무가 예상과 다릅니다."),
     "counts": ("mismatch", "저장 상태, 감사 건수 또는 세션 수가 해당 단계의 예상값과 다릅니다."),
     "interrupted": ("interrupted", "VM 검사가 완료되기 전에 중단됐습니다."),
+    "before-edit": ("interrupted", "업무 변경 전 화면의 응답을 모두 확인하지 못했습니다."),
+    "edit": ("interrupted", "업무 변경 단계에서 중단됐습니다. 저장 여부는 미확인입니다."),
+    "edit-response": ("interrupted", "업무 변경 요청의 응답 완료를 확인하지 못했습니다."),
+    "edit-lists": ("interrupted", "업무 변경 응답 후 업무와 공지 목록의 응답을 모두 확인하지 못했습니다."),
+    "edit-ui": ("interrupted", "업무 변경 후 목록 응답을 받았지만 화면 상태 확인을 마치지 못했습니다."),
     "reload": ("interrupted", "새로고침 단계에서 검사가 중단됐습니다. 화면과 응답의 일치는 미확인입니다."),
     "before-reload": ("interrupted", "새로고침 전 화면의 응답을 모두 확인하지 못했습니다."),
     "reload-session": ("interrupted", "새로고침 후 세션 응답을 확인하지 못했습니다."),
@@ -159,7 +164,7 @@ def _review(raw: bytes, browser: bool, expected: str | None) -> dict:
             return {"held": "login"}
         stage = re.search(rb"(?m)^VM check incomplete after [0-9]+\.[0-9]+s: Browser unverified at "
                           rb"(?:change|repeat)/(control-reload|reload|before-reload|reload-session|"
-                          rb"reload-lists|reload-ui)(?:, HTTP |\r?$)", raw)
+                          rb"reload-lists|reload-ui|before-edit|edit|edit-response|edit-lists|edit-ui)(?:, HTTP |\r?$)", raw)
         if browser and stage:
             name = stage[1].decode("ascii")
             return {"held": "reload" if name == "control-reload" else name}
