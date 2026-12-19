@@ -29,7 +29,8 @@ def browser_workflow(port, phase, item_id, user):
         failure = json.loads(completed.stdout) if completed.stdout else {"error": "driver"}
         error = failure.get("error")
         if error in ("launch", "driver", "context", "load", "form", "sign-in", "dashboard", "before",
-                     "control-reload", "edit", "reload", "observations"):
+                     "control-reload", "edit", "reload", "observations", "before-reload",
+                     "reload-session", "reload-lists", "reload-ui"):
             codes = [c for c in failure.get("codes", [])[:13] if type(c) is int and 100 <= c <= 599]
             print("STACK_ERROR browser", error, *codes, flush=True)
         raise RuntimeError("Browser workflow failed")

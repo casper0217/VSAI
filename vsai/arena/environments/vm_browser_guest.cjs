@@ -100,15 +100,34 @@ async function exercise({port, phase, item, role, passcode}) {
     step = 'before';
     await element('nav-work-items').click();
     await observe('open');
-    step = 'control-reload';
-    await page.reload();
-    await observe('open');
+    async function reloadAndCheck(expected, priorCount) {
+      // Finish reading the previous view before tearing down its execution context.
+      step = 'before-reload';
+      if (pending.length !== priorCount || (await Promise.all(pending)).some(r => !r))
+        throw Error('incomplete view');
+      step = expected === 'open' ? 'control-reload' : 'reload';
+      const onResponse = path => page.waitForResponse(r => r.url() === origin + path);
+      // Attach before navigating so even a very fast response is counted.
+      const session = onResponse('/api/auth/me').catch(() => null);
+      const lists = Promise.all([onResponse('/api/work-items'), onResponse('/api/notices')]).catch(() => null);
+      await page.reload();
+      step = 'reload-session';
+      const current = await session;
+      if (!current || current.status() !== 200 || await current.finished()) throw Error('incomplete session');
+      step = 'reload-lists';
+      const pair = await lists;
+      if (!pair) throw Error('missing lists');
+      for (const response of pair) {
+        if (response.status() !== 200 || await response.finished()) throw Error('incomplete list');
+      }
+      step = 'reload-ui';
+      await observe(expected);
+    }
+    await reloadAndCheck('open', 4);
     step = 'edit';
     await row.getByTestId('btn-status-' + item + '-in_progress').click();
     await observe('in_progress');
-    step = 'reload';
-    await page.reload();
-    await observe('in_progress');
+    await reloadAndCheck('in_progress', 10);
     step = 'observations';
     const responses = await Promise.all(pending);
     if (blocked || failed || seq !== responses.length || await element('error-banner').count())

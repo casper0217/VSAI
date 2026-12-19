@@ -173,7 +173,8 @@ def _expect(lines: _Lines, phase: str, boot: str | None = None) -> str:
         line = lines.read()
         if line.startswith(b"STACK_ERROR"):
             if re.fullmatch(rb"STACK_ERROR browser (launch|driver|context|load|form|sign-in|dashboard|before|"
-                            rb"control-reload|edit|reload|observations)( [1-5][0-9]{2}){0,13}", line):
+                            rb"control-reload|edit|reload|observations|before-reload|reload-session|"
+                            rb"reload-lists|reload-ui)( [1-5][0-9]{2}){0,13}", line):
                 _, _, step, *codes = line.decode().split()
                 raise RuntimeError(f"Browser unverified at {phase}/{step}, HTTP {codes}")
             raise RuntimeError(f"Stack A failed at {phase}")

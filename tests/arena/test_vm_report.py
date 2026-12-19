@@ -408,3 +408,19 @@ def test_malformed_page_evidence_is_held(tmp_path, change):
     folder, result = review(tmp_path, data)
     assert result["state"] != "consistent" and "page_coverage" not in result
     assert b"private-marker" not in (folder / "vm_evidence.json").read_bytes()
+
+
+@pytest.mark.parametrize("stage", ["control-reload", "reload", "before-reload", "reload-session", "reload-lists", "reload-ui"])
+def test_interrupted_reload_preserves_only_the_verified_stage(tmp_path, stage):
+    from unittest.mock import Mock
+    from vsai.arena.environments.vm_check import _expect
+
+    stream = Mock()
+    stream.read.return_value = f"STACK_ERROR browser {stage} 401 200".encode()
+    with pytest.raises(RuntimeError) as error:
+        _expect(stream, "repeat")
+    raw = f"VM check incomplete after 12.34s: {error.value}\nprivate-marker".encode()
+    folder, result = review(tmp_path, raw)
+    assert result["reason"] == ("reload" if stage == "control-reload" else stage)
+    assert result["state"] == "interrupted" and "새로고침" in summarize_run(folder).facts
+    assert all(b"private-marker" not in path.read_bytes() for path in folder.iterdir())
