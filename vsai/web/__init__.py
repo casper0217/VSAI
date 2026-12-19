@@ -30,7 +30,10 @@ from vsai.web.har_importer import (
     build_synthetic_har_from_stack_run,
     generate_business_workflow_report,
 )
+from vsai.web.report_run import load_run_result
 from vsai.web.observation_model import (
+    BrowserHealthCounts,
+    BrowserStorageCounts,
     CookieSecurityFlags,
     NormalizedApplicationState,
     NormalizedHttpRequest,
@@ -49,6 +52,8 @@ from vsai.web.observation_model import (
 __all__ = [
     "ASMDiffScanner",
     "ArmStats",
+    "BrowserHealthCounts",
+    "BrowserStorageCounts",
     "CookieSecurityFlags",
     "ExplorationEngine",
     "Guardrail",
@@ -80,6 +85,7 @@ __all__ = [
     "extract_routes_from_js",
     "find_missing_security_headers",
     "generate_business_workflow_report",
+    "load_run_result",
     "inspect_jwt_token",
     "map_app_coverage",
     "parse_openapi_json",

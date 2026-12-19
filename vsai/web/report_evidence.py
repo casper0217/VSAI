@@ -1,0 +1,169 @@
+"""Cross-check summary inputs against saved observations, without opening the source HAR or DB."""
+from __future__ import annotations
+
+import json
+import re
+from collections import Counter
+
+from vsai.web.observation_model import (
+    NormalizedObservationBundle, audit_observation_bundle_protection, redact_inline_secrets_and_pii,
+)
+
+
+class ReportEvidenceError(ValueError):
+    """Safe for callers to distinguish from provider configuration errors."""
+
+
+def _require(ok: bool) -> None:
+    if not ok:
+        raise ReportEvidenceError("Report evidence or count mismatch")
+
+
+def _count(data: dict, key: str) -> int:
+    n = data[key]
+    _require(type(n) is int and n >= 0)
+    return n
+
+
+def _same(left, right) -> bool:
+    # Python equality would silently accept true for 1 (and 1.0 for 1).
+    return json.dumps(left, sort_keys=True, allow_nan=False) == json.dumps(right, sort_keys=True, allow_nan=False)
+
+
+def _bundle(raw: dict, audit: dict) -> NormalizedObservationBundle:
+    bundle = NormalizedObservationBundle.model_validate(raw)
+    _require(_same(raw, bundle.model_dump(mode="json")))
+    _require(audit["passed"] is True and _same(audit, audit_observation_bundle_protection(bundle)))
+    return bundle
+
+
+def har_completeness_grade(counts: dict) -> str:
+    if not _count(counts, "parsed_events_count"):
+        return "empty_or_unparsed"
+    if _count(counts, "truncated_by_max_steps_count"):
+        return "truncated_by_max_steps"
+    if _count(counts, "skipped_malformed_entries_count") or _count(counts, "missing_status_count"):
+        return "incomplete_malformed"
+    if any(_count(counts, k) for k in ("missing_timestamp_count", "unknown_actor_events_count",
+                                       "missing_request_id_count", "unknown_screen_events_count")):
+        return "partial_with_unknowns"
+    return "complete"
+
+
+def verify_har(result: dict, manifest: dict | None, raw: dict) -> None:
+    bundle = _bundle(raw, result["protection_audit"])
+    facts = result["section_1_observed_facts"]
+    events = bundle.network_events
+    source = result["provenance"]
+    sha = source["source_sha256"]
+    _require(source["source_type"] == "har_offline_import" and source["replay_executed"] is False
+             and _count(source, "network_calls_made") == 0)
+    _require(re.fullmatch("[a-f0-9]{64}", sha) is not None)
+    if manifest is not None:
+        _require(sha == manifest["source_sha256"] and _count(manifest, "network_calls_made") == 0
+                 and _count(manifest, "paid_api_calls") == 0)
+    _require(facts["collector_kind"] == bundle.collector_kind == "har_archive"
+             and facts["bundle_id"] == bundle.bundle_id and facts["target_app_id"] == bundle.target_app_id
+             and facts["bundle_sha256"] == result["protection_audit"]["bundle_sha256"])
+    _require(_count(facts, "total_network_events") == len(events))
+    _require(_count(facts, "business_api_events_count") ==
+             sum(e.request.canonical_path.startswith("/api/") for e in events))
+    _require(_same(facts["status_code_distribution"], Counter(str(e.response.final_status_code) for e in events)))
+    _require(_same(facts["observed_actor_distribution"], Counter(e.request.actor_role_id for e in events)))
+
+    counts = result["completeness"]
+    total = _count(counts, "total_raw_entries")
+    processed = min(total, _count(counts, "max_steps_applied"))
+    skipped = _count(counts, "skipped_malformed_entries_count")
+    truncated = _count(counts, "truncated_by_max_steps_count")
+    _require(_count(counts, "processed_entries_count") == processed == len(events) + skipped)
+    _require(_count(counts, "parsed_events_count") == len(events) and truncated == total - processed)
+    _require(_count(counts, "missing_request_id_count") ==
+             sum(not (e.response.response_request_id or e.request.request_id) for e in events))
+    grade = har_completeness_grade(counts)
+    _require(counts["completeness_grade"] == grade and counts["is_complete"] is (grade == "complete"))
+    rows = counts["skipped_malformed_entries"]
+    _require(isinstance(rows, list) and len(rows) == skipped)
+    indices = {_count(row, "entry_index") for row in rows}
+    _require(len(indices) == skipped and all(i < processed for i in indices))
+    for key, value in (("source_sha256", sha), ("truncated_by_max_steps", truncated),
+                       ("unknown_screen", _count(counts, "unknown_screen_events_count")),
+                       ("missing_timestamps", _count(counts, "missing_timestamp_count")),
+                       ("unknown_actor_events", _count(counts, "unknown_actor_events_count")),
+                       ("skipped_malformed_entries", skipped)):
+        notes = [v for v in bundle.unmeasured_cost_notes if v.startswith(key + "=")]
+        optional = key in ("missing_timestamps", "unknown_actor_events", "skipped_malformed_entries")
+        expected = [] if optional and not value else [f"{key}={value}"]
+        _require(notes == expected)
+
+
+def verify_local(result: dict, raw: list, audit: dict) -> None:
+    contract = result["data_contract_consistency"]
+    _require(isinstance(raw, list) and _count(contract, "bundles_count") == len(raw) > 0)
+    bundles = [_bundle(b, a) for b, a in zip(raw, contract["bundle_audits"], strict=True)]
+    counts = audit["summary"]
+    _require(audit["privacy_audit_passed"] is True and audit["privacy_audit_issues"] == [])
+    _require(contract["all_bundles_protected"] is True and contract["audit_correlation_privacy_passed"] is True)
+    _require(_same(contract["audit_correlation_summary"], counts))
+    _require(counts["counting_policy"]["healthcheck_paths_excluded_from_business_id_diff"] == ["/api/health"])
+    _require(_count(counts, "total_observed_events_count") == sum(len(b.network_events) for b in bundles))
+    api = ((b, e) for b in bundles for e in b.network_events if e.request.canonical_path.startswith("/api/"))
+    seen, matched = set(), set()
+    business = missing = health = actor_mismatches = unknown_actors = 0
+    for (bundle, event), row in zip(api, audit["sanitized_records"], strict=True):
+        request, response = event.request, event.response
+        rid = response.response_request_id or request.request_id
+        _require(row["bundle_id"] == bundle.bundle_id and row["collector_kind"] == bundle.collector_kind
+                 and row["event_id"] == event.event_id and row["method"] == request.method
+                 and row["canonical_path"] == request.canonical_path and row["status_code"] == response.final_status_code
+                 and row["observed_actor_role_id"] == request.actor_role_id
+                 and row["request_id"] == (redact_inline_secrets_and_pii(rid) if rid else None))
+        found = row["matched_in_sqlite_audit"]
+        _require(type(found) is bool and found == (row["sqlite_audit_actor_role_id"] is not None))
+        _require((row["record_kind"] == "healthcheck") == (request.canonical_path == "/api/health"))
+        if row["record_kind"] == "healthcheck":
+            health += 1
+            continue
+        business += 1
+        if found:
+            same_actor = request.actor_role_id == row["sqlite_audit_actor_role_id"]
+            _require(row["actor_matches_sqlite_audit"] is same_actor)
+            actor_mismatches += not same_actor
+            unknown_actors += request.actor_role_id == "UNKNOWN"
+        else:
+            _require(row["actor_matches_sqlite_audit"] is None)
+        if not rid:
+            _require(not found)
+            missing += 1
+        else:
+            seen.add(rid)
+            if found:
+                matched.add(rid)
+    for key, value in {
+        "healthcheck_observed_events_count": health, "business_api_observed_events_count": business,
+        "missing_request_id_count": missing, "unique_business_request_ids_count": len(seen),
+        "matched_business_request_ids_count": len(matched), "unmatched_business_request_ids_count": len(seen - matched),
+        "observed_duplicate_request_id_count": business - missing - len(seen),
+        "total_actor_mismatch_count": actor_mismatches, "unknown_actor_business_events_count": unknown_actors,
+    }.items():
+        _require(_count(counts, key) == value)
+
+    gate = result["verification_gate"]
+    gates = gate["gates"]
+    _require(isinstance(gates, dict) and all(type(v) is bool for v in gates.values()))
+    _require({"required_business_checks_passed", "playwright_status_trace_non_empty",
+              "observation_bundle_protection_passed", "audit_correlation_privacy_passed",
+              "request_id_integrity_passed", "bidirectional_observation_completeness_passed",
+              "request_id_no_duplicates_both_sides", "observed_actor_accuracy_passed",
+              "reset_and_runtime_metadata_consistent"} <= gates.keys())
+    _require(gates["request_id_integrity_passed"] is (bool(seen) and not missing and seen == matched))
+    passed = all(gates.values())
+    if passed:
+        _require(not actor_mismatches and not unknown_actors
+                 and counts["bidirectional_completeness_passed"] is True
+                 and counts["actor_accuracy_passed"] is True
+                 and business == len(seen) == _count(counts, "sqlite_unique_business_request_ids_count")
+                 and _count(counts, "sqlite_duplicate_request_id_count") == 0
+                 and _count(counts, "sqlite_only_business_request_ids_count") == 0)
+    _require(isinstance(gate["failed_gates"], list) and passed == (not gate["failed_gates"]))
+    _require(result["overall_passed"] is gate["overall_passed"] is passed)

@@ -12,6 +12,7 @@ from typing import Literal
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from vsai.web.report_evidence import ReportEvidenceError
 from vsai.web.report_run import HAR_REPORT, LOCAL_REPORT, ReportFormat, load_report
 from vsai.web.summary_usage import OUTPUT_LIMIT, SummaryBudget, UsageTotals, reserve, settle
 
@@ -48,6 +49,7 @@ class RunSummary(BaseModel):
     provider: str
     model: str | None
     facts: str
+    evidence_check: Literal["saved_observations_consistent"] | None = None
     commentary: str | None = None
     status: Literal["ok", "no_data", "refused", "invalid_response", "timeout", "request_failed",
                     "budget_blocked"] = "ok"
@@ -131,7 +133,8 @@ def summarize_run(directory: str | Path, config: SummaryConfig | None = None,
     if layout == LOCAL_REPORT and config.provider == "openai":
         raise ValueError("Local lab reports cannot use external providers")
     facts, observed = _facts(layout, result)
-    summary = RunSummary(provider=config.provider, model=config.model, facts=facts)
+    summary = RunSummary(provider=config.provider, model=config.model, facts=facts,
+                         evidence_check="saved_observations_consistent")
     if not observed:
         summary.status = "no_data"
         return summary
@@ -201,6 +204,8 @@ def main() -> int:
         parser.error("요약 제공자와 모델, 포트, 예산 및 단가 설정을 확인하세요.")
     try:
         summary = summarize_run(args.directory, config)
+    except ReportEvidenceError:
+        parser.error("저장된 관측 기록과 집계 또는 파일 해시를 확인할 수 없어 요약을 중단했습니다.")
     except sqlite3.Error:
         parser.error("요약 사용량 장부를 읽거나 기록할 수 없습니다. 재실행 전 장부를 확인하세요.")
     except (ValueError, KeyError, TypeError, AttributeError, OSError, RuntimeError):

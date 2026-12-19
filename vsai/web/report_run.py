@@ -1,6 +1,7 @@
 """Shared execution records for local observation reports. No network or model calls."""
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -10,6 +11,8 @@ from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+
+from vsai.web.report_evidence import ReportEvidenceError, verify_har, verify_local
 
 DEFAULT_RUNS_ROOT = Path("reports/runs")
 
@@ -58,13 +61,15 @@ class ReportRun:
             "report_file": self.format.markdown,
         }
 
-    def _status(self, state: str) -> None:
+    def _status(self, state: str, *, artifact_sha256: dict[str, str] | None = None) -> None:
         assert self.directory is not None
         data = {
             "run_id": self.run_id, "kind": self.format.kind, "status": state,
             "started_at_utc": self.started_at_utc,
             "finished_at_utc": None if state == "running" else utc_now(),
         }
+        if artifact_sha256 is not None:
+            data["artifact_sha256"] = artifact_sha256
         # Readers always see a complete JSON object, even during a transition.
         if self.directory.is_symlink():
             raise OSError("Linked report directory")
@@ -84,31 +89,60 @@ class ReportRun:
             os.close(dfd)
 
 
-def _read_object(path: Path) -> dict:
-    if path.is_symlink():
-        raise ValueError("Unexpected report link")
-    value = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(value, dict):
-        raise ValueError("Invalid report object")
+def _unique_object(pairs: list) -> dict:
+    obj = dict(pairs)
+    if len(obj) != len(pairs):
+        raise ValueError("Duplicate JSON field")
+    return obj
+
+
+def _reject_constant(_: str) -> None:
+    raise ValueError("Non-finite number")
+
+
+def _parse(data: bytes, *, as_list: bool = False):
+    try:
+        value = json.loads(data.decode("utf-8"), object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+    except (ValueError, RecursionError):
+        raise ReportEvidenceError("Invalid report JSON") from None
+    if not isinstance(value, list if as_list else dict):
+        raise ReportEvidenceError("Invalid report object")
     return value
 
 
-def _checked_result(directory: Path, layout: ReportFormat, run_id: str) -> dict:
+def _checked_result(directory: Path, layout: ReportFormat, run_id: str) -> tuple[dict, dict[str, str]]:
     if directory.is_symlink():
         raise ValueError("Linked report directory")
-    paths = [directory / name for name in layout.artifacts]
-    if not all(p.is_file() and not p.is_symlink() for p in paths):
-        raise RuntimeError("Incomplete report artifacts")
-    manifest = _read_object(directory / "manifest.json")
+    documents, digests = {}, {}
+    for name in layout.artifacts:
+        path = directory / name
+        if not path.is_file() or path.is_symlink():
+            raise RuntimeError("Incomplete report artifacts")
+        data = path.read_bytes()
+        digests[name] = hashlib.sha256(data).hexdigest()
+        if name != layout.markdown:
+            documents[name] = _parse(data, as_list=name == "sanitized_observation_bundles.json")
+    manifest = documents["manifest.json"]
     if (manifest.get("run_id") != run_id or manifest.get("kind") != layout.kind
             or manifest.get("artifacts") != list(layout.artifacts)
             or manifest.get("result_file") != layout.result
             or manifest.get("report_file") != layout.markdown):
         raise ValueError("Report manifest mismatch")
-    result = _read_object(directory / layout.result)
+    result = documents[layout.result]
     if result.get("run_id") != run_id:
         raise ValueError("Report identity mismatch")
-    return result
+    try:
+        if layout == HAR_REPORT:
+            verify_har(result, manifest, documents["normalized_bundle.json"])
+        elif layout == LOCAL_REPORT:
+            verify_local(result, documents["sanitized_observation_bundles.json"],
+                         documents["sanitized_audit_correlation.json"])
+        else:
+            raise ValueError("Unknown report format")
+    except (KeyError, AttributeError, TypeError, ValueError, RecursionError, OverflowError):
+        # Never echo validation input (which can include observation data).
+        raise ReportEvidenceError("Report evidence or count mismatch") from None
+    return result, digests
 
 
 def load_report(directory: str | Path) -> tuple[ReportFormat, dict]:
@@ -116,12 +150,18 @@ def load_report(directory: str | Path) -> tuple[ReportFormat, dict]:
     folder = Path(directory)
     if folder.is_symlink():
         raise ValueError("Linked report directory")
-    status = _read_object(folder / "run_status.json")
+    path = folder / "run_status.json"
+    if path.is_symlink():
+        raise ValueError("Unexpected report link")
+    status = _parse(path.read_bytes())
     if status.get("status") != "completed":
         raise RuntimeError("Report run is not complete")
     for layout in (LOCAL_REPORT, HAR_REPORT):
         if status.get("kind") == layout.kind and isinstance(status.get("run_id"), str):
-            return layout, _checked_result(folder, layout, status["run_id"])
+            result, digests = _checked_result(folder, layout, status["run_id"])
+            if status.get("artifact_sha256") != digests:
+                raise ReportEvidenceError("Report artifact digest missing or mismatched")
+            return layout, result
     raise ValueError("Unknown report format or missing run_id")
 
 
@@ -155,9 +195,9 @@ def record_run(
     try:
         run._status("running")
         yield run
-        _checked_result(directory, layout, run_id)
+        _, digests = _checked_result(directory, layout, run_id)
         # A saved result can legitimately describe a failed business check.
-        run._status("completed")
+        run._status("completed", artifact_sha256=digests)
     except BaseException as exc:
         with suppress(OSError):  # A storage failure must not hide the original exception.
             run._status("interrupted" if isinstance(exc, (KeyboardInterrupt, SystemExit)) else "failed")

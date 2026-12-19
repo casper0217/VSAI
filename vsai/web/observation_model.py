@@ -8,7 +8,7 @@ Chrome DevTools(Request / Response / Network / Application)의 관측 개념을 
 - HTTP 요청/응답 헤더·URL 자격증명·민감 쿼리 파라미터·경로·컨텐츠 타입·식별자
 - 애플리케이션 상태의 route_path, page_title, actor_role_id, assigned_actor_role_id,
   auth_state_basis, visible_form_actions, visible_api_endpoints,
-  local_storage_key_names, session_storage_key_names, cookie_flags(name/path)
+  storage_counts (이전 기록은 저장소 키 이름), cookie_flags(name/path)
 - 번들 메타데이터(target_app_id, target_app_version, unmeasured_cost_notes)
 - 탐지·치환 패턴: Bearer 토큰, JWT, 이메일(URL 인코딩 포함), 전화번호,
   합성 주민등록번호/SSN/16자리 카드번호 형식, API/세션 키 접두사(sk-/syn-sess- 등),
@@ -24,7 +24,7 @@ from collections import Counter
 from typing import Any, Literal
 from urllib.parse import parse_qsl, unquote, urlencode, urlsplit, urlunsplit
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_serializer, model_validator
 
 ObservationCollectorKind = Literal[
     "playwright_cdp",
@@ -223,6 +223,11 @@ class NormalizedHttpRequest(BaseModel):
     def _sanitize_raw_url(cls, v: str) -> str:
         return redact_url_secrets(str(v))
 
+    @field_validator("method")
+    @classmethod
+    def _sanitize_method(cls, v: str) -> str:
+        return redact_inline_secrets_and_pii(v)
+
     @field_validator("canonical_path", "actor_role_id", mode="before")
     @classmethod
     def _sanitize_req_strings(cls, v: str) -> str:
@@ -312,9 +317,23 @@ class NormalizedNetworkEvent(BaseModel):
     same_origin: bool = True
     tls_protocol: str | None = None
 
+    @field_validator("event_id", "tls_protocol")
+    @classmethod
+    def _sanitize_event_metadata(cls, v: str | None) -> str | None:
+        return None if v is None else redact_inline_secrets_and_pii(v)
+
+
+class BrowserStorageCounts(BaseModel):
+    """Per-snapshot item counts. None denotes inaccessible storage, not an empty store."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+
+    local: int | None = Field(ge=0)
+    session: int | None = Field(ge=0)
+
 
 class NormalizedApplicationState(BaseModel):
-    """정규화 애플리케이션 상태 관측 (라우트·UI 액션·인증 상태·저장소 키 이름만 기록, 전 필드 비식별화 강제).
+    """정규화 애플리케이션 상태 관측. 새 브라우저 기록은 저장소별 항목 수만 포함한다.
 
     `assigned_actor_role_id`: 실험·워크플로에 배정된 사용자 ID.
     `actor_role_id`: 해당 화면 시점의 실제 관측된 세션 주체(`anonymous` / 인증 사용자).
@@ -330,9 +349,31 @@ class NormalizedApplicationState(BaseModel):
     auth_state_basis: str = ""
     visible_form_actions: tuple[str, ...] = ()
     visible_api_endpoints: tuple[str, ...] = ()
+    storage_counts: BrowserStorageCounts | None = None
+    # Retained for round-tripping existing offline archives only.
     local_storage_key_names: tuple[str, ...] = ()
     session_storage_key_names: tuple[str, ...] = ()
     cookie_flags: tuple[CookieSecurityFlags, ...] = ()
+
+    @model_validator(mode="after")
+    def _validate_storage_format(self) -> "NormalizedApplicationState":
+        if self.storage_counts is not None and (self.local_storage_key_names or self.session_storage_key_names):
+            raise ValueError("Storage counts cannot be combined with legacy key names")
+        return self
+
+    @model_serializer(mode="wrap")
+    def _serialize_storage_format(self, handler: Any) -> dict[str, Any]:
+        data = handler(self)
+        if self.storage_counts is None:
+            data.pop("storage_counts", None)
+        # Only archived inputs that explicitly used the legacy schema retain it.
+        # HTTP and HAR states never measured Web Storage.
+        if self.storage_counts is not None or self.model_fields_set.isdisjoint(
+            {"local_storage_key_names", "session_storage_key_names"}
+        ):
+            data.pop("local_storage_key_names", None)
+            data.pop("session_storage_key_names", None)
+        return data
 
     @field_validator("route_path", mode="before")
     @classmethod
@@ -361,6 +402,16 @@ class NormalizedApplicationState(BaseModel):
         return _sanitize_str_tuple(v, is_url_like=False)
 
 
+class BrowserHealthCounts(BaseModel):
+    """Counts for a single page workflow. A page error and a console error can overlap."""
+
+    model_config = ConfigDict(frozen=True, strict=True, extra="forbid")
+
+    console_warnings: int = Field(ge=0)
+    console_errors: int = Field(ge=0)
+    uncaught_page_errors: int = Field(ge=0)
+
+
 class NormalizedObservationBundle(BaseModel):
     """4계층 근거 분리 불변식 + 중첩 불변성 + 직렬화 비식별화를 강제하는 브라우저 비종속 관측 번들."""
 
@@ -375,7 +426,21 @@ class NormalizedObservationBundle(BaseModel):
     can_confirm_finding_alone: Literal[False] = False
     network_events: tuple[NormalizedNetworkEvent, ...] = ()
     application_states: tuple[NormalizedApplicationState, ...] = ()
+    browser_health: BrowserHealthCounts | None = None
     unmeasured_cost_notes: tuple[str, ...] = ()
+
+    @model_serializer(mode="wrap")
+    def _omit_unmeasured_health(self, handler: Any) -> dict[str, Any]:
+        # Old bundles must retain their hashes. An observed zero is meaningful.
+        data = handler(self)
+        if self.browser_health is None:
+            data.pop("browser_health", None)
+        return data
+
+    @field_validator("collected_at_utc")
+    @classmethod
+    def _sanitize_collection_time(cls, v: str) -> str:
+        return redact_inline_secrets_and_pii(v)
 
     @field_validator("bundle_id", "target_app_id", "target_app_version", mode="before")
     @classmethod

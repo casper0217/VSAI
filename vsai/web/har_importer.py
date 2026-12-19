@@ -30,6 +30,8 @@ from vsai.web.collectors import (
     compute_json_structure_hash,
     parse_set_cookie_flags,
 )
+from vsai.web.report_evidence import har_completeness_grade, verify_har
+from vsai.web.report_run import HAR_REPORT, ReportRun, publish_artifacts, record_run, utc_now
 from vsai.web.observation_model import (
     AuthSessionState,
     NetworkInitiatorKind,
@@ -189,16 +191,22 @@ class HarObservationCollector(ObservationCollectorAdapter):
                     "title": redact_inline_secrets_and_pii(str(pg.get("title") or "")),
                     "startedDateTime": str(pg.get("startedDateTime") or ""),
                     "route_path": str(pg.get("_route_path") or ""),
+                    "page_origin": str(pg.get("_page_origin") or "observed_browser_page"),
                 }
 
         raw_entries = log_obj.get("entries")
         if not isinstance(raw_entries, list):
             raise ValueError("Invalid HAR archive: 'log.entries' must be a list")
 
+        # P0-2: 전체 입력·처리 대상·max_steps 제한 미처리 건수를 명확히 분리 집계
+        effective_limit = max(0, int(max_steps))
+        selected_raw_entries = raw_entries[:effective_limit]
+        truncated_by_max_steps_count = max(0, len(raw_entries) - len(selected_raw_entries))
+
         # 1) 시간 순서 정렬 (startedDateTime 오름차순 + 누락 시 원본 순번 유지)
         indexed_entries: list[tuple[int, datetime | None, Any]] = []
         missing_timestamp_count = 0
-        for idx, ent in enumerate(raw_entries[:max_steps]):
+        for idx, ent in enumerate(selected_raw_entries):
             dt = _parse_iso_timestamp(ent.get("startedDateTime")) if isinstance(ent, dict) else None
             if dt is None:
                 missing_timestamp_count += 1
@@ -235,13 +243,17 @@ class HarObservationCollector(ObservationCollectorAdapter):
 
         events: list[NormalizedNetworkEvent] = []
         timeline_records: list[dict[str, Any]] = []
-        screen_api_map: dict[str, dict[str, Any]] = {}
+        observed_screen_api_map: dict[str, dict[str, Any]] = {}
+        synthetic_screen_api_map: dict[str, dict[str, Any]] = {}
         skipped_malformed: list[dict[str, Any]] = []
         incomplete_entries: list[dict[str, Any]] = []
         missing_status_count = 0
         missing_request_id_count = 0
         missing_response_body_count = 0
         unknown_actor_count = 0
+        observed_screen_linked_count = 0
+        synthetic_preassigned_only_count = 0
+        unknown_screen_count = 0
 
         # 관측 주체 초기값: 인증 전 쿠키 헤더 존재 여부를 보고 UNKNOWN 또는 anonymous로 시작(추측 금지)
         current_actor = "UNKNOWN"
@@ -390,63 +402,109 @@ class HarObservationCollector(ObservationCollectorAdapter):
             )
             events.append(ev)
 
-            # 화면(page/route) <-> 업무 API 이벤트 관계 매핑
+            # P1-1: 실제 관측된 화면 연결 vs 합성 HAR 사전 배정 화면 분리 (근거 부족 시 observed_screen_route="UNKNOWN")
             pageref = str(ent.get("pageref") or "")
             referer_path = ""
             if req_headers.get("referer"):
                 referer_path = urlsplit(redact_url_secrets(req_headers["referer"])).path or "/"
-            if pageref in page_by_id:
-                pg_info = page_by_id[pageref]
-                screen_route = pg_info["route_path"] or referer_path or f"/{pageref}"
-                screen_title = pg_info["title"]
-            elif initiator == "navigation":
-                screen_route = canonical_path
-                screen_title = ""
-            elif referer_path:
-                screen_route = referer_path
-                screen_title = ""
-            else:
-                screen_route = "UNKNOWN_SCREEN"
-                screen_title = ""
+            preassigned_screen = str(ent.get("_synthetic_preassigned_screen") or "").strip() or None
+            pg_info = page_by_id.get(pageref) if pageref in page_by_id else None
+            pg_is_synthetic = bool(pg_info and pg_info.get("page_origin") == "synthetic_preassigned")
+            if pg_is_synthetic and pg_info and preassigned_screen is None:
+                preassigned_screen = pg_info["route_path"] or f"/{pageref}"
 
-            srec = screen_api_map.setdefault(
-                screen_route,
+            observed_screen_route = "UNKNOWN"
+            observed_screen_title = ""
+            screen_link_provenance = "UNKNOWN"
+
+            if initiator == "navigation":
+                observed_screen_route = canonical_path
+                observed_screen_title = pg_info["title"] if (pg_info and not pg_is_synthetic) else ""
+                screen_link_provenance = "observed_navigation"
+                observed_screen_linked_count += 1
+            elif referer_path:
+                observed_screen_route = referer_path
+                observed_screen_title = pg_info["title"] if (pg_info and not pg_is_synthetic) else ""
+                screen_link_provenance = "observed_referer"
+                observed_screen_linked_count += 1
+            elif pg_info is not None and not pg_is_synthetic:
+                observed_screen_route = pg_info["route_path"] or f"/{pageref}"
+                observed_screen_title = pg_info["title"]
+                screen_link_provenance = "observed_pageref"
+                observed_screen_linked_count += 1
+            elif preassigned_screen is not None:
+                observed_screen_route = "UNKNOWN"
+                screen_link_provenance = "synthetic_preassigned_only"
+                synthetic_preassigned_only_count += 1
+                unknown_screen_count += 1
+                entry_gaps.append("observed_screen_unknown_synthetic_preassigned_only")
+            else:
+                observed_screen_route = "UNKNOWN"
+                screen_link_provenance = "UNKNOWN"
+                unknown_screen_count += 1
+                entry_gaps.append("observed_screen_unknown")
+
+            ev_summary_row = {
+                "seq": len(events),
+                "event_id": event_id,
+                "started_at_utc": parsed_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ") if parsed_dt else "UNKNOWN",
+                "actor_role_id": req_actor,
+                "method": method,
+                "canonical_path": canonical_path,
+                "status_code": status_code,
+                "initiator": initiator,
+                "request_id": req_id or "UNKNOWN",
+                "body_field_names": list(body_fields),
+                "latency_ms": latency_ms,
+                "screen_link_provenance": screen_link_provenance,
+            }
+
+            srec = observed_screen_api_map.setdefault(
+                observed_screen_route,
                 {
-                    "route_path": screen_route,
-                    "page_title": screen_title,
+                    "route_path": observed_screen_route,
+                    "page_title": observed_screen_title,
+                    "screen_origin": "observed" if observed_screen_route != "UNKNOWN" else "unknown_unlinked",
                     "actors": [],
                     "api_endpoints": [],
                     "events": [],
                 },
             )
-            if screen_title and not srec["page_title"]:
-                srec["page_title"] = screen_title
+            if observed_screen_title and not srec["page_title"]:
+                srec["page_title"] = observed_screen_title
             if req_actor not in srec["actors"]:
                 srec["actors"].append(req_actor)
             if canonical_path.startswith("/api/") and canonical_path not in srec["api_endpoints"]:
                 srec["api_endpoints"].append(canonical_path)
-            srec["events"].append(
-                {
-                    "seq": len(events),
-                    "event_id": event_id,
-                    "started_at_utc": parsed_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ") if parsed_dt else "UNKNOWN",
-                    "actor_role_id": req_actor,
-                    "method": method,
-                    "canonical_path": canonical_path,
-                    "status_code": status_code,
-                    "initiator": initiator,
-                    "request_id": req_id or "UNKNOWN",
-                    "body_field_names": list(body_fields),
-                    "latency_ms": latency_ms,
-                }
-            )
+            srec["events"].append(ev_summary_row)
+
+            if preassigned_screen is not None:
+                syn_rec = synthetic_screen_api_map.setdefault(
+                    preassigned_screen,
+                    {
+                        "route_path": preassigned_screen,
+                        "page_title": pg_info["title"] if pg_info else "",
+                        "screen_origin": "synthetic_preassigned",
+                        "actors": [],
+                        "api_endpoints": [],
+                        "events": [],
+                    },
+                )
+                if req_actor not in syn_rec["actors"]:
+                    syn_rec["actors"].append(req_actor)
+                if canonical_path.startswith("/api/") and canonical_path not in syn_rec["api_endpoints"]:
+                    syn_rec["api_endpoints"].append(canonical_path)
+                syn_rec["events"].append(ev_summary_row)
 
             timeline_records.append(
                 {
                     "seq": len(events),
                     "orig_entry_index": orig_idx,
                     "started_at_utc": parsed_dt.strftime("%Y-%m-%dT%H:%M:%S.%fZ") if parsed_dt else "UNKNOWN",
-                    "screen_route": screen_route,
+                    "screen_route": observed_screen_route,
+                    "observed_screen_route": observed_screen_route,
+                    "synthetic_preassigned_screen_route": preassigned_screen,
+                    "screen_link_provenance": screen_link_provenance,
                     "event_id": event_id,
                     "actor_role_id": req_actor,
                     "method": method,
@@ -459,9 +517,9 @@ class HarObservationCollector(ObservationCollectorAdapter):
             if entry_gaps:
                 incomplete_entries.append({"seq": len(events), "orig_entry_index": orig_idx, "gaps": entry_gaps})
 
-        # NormalizedApplicationState 구성 (화면별 관측 주체·연결 API·인증 근거 기록)
+        # NormalizedApplicationState 구성 (실제 관측 화면 연결 기준만 사용, 미연결은 UNKNOWN)
         app_states: list[NormalizedApplicationState] = []
-        for sroute, srec in screen_api_map.items():
+        for sroute, srec in observed_screen_api_map.items():
             primary_actor = srec["actors"][-1] if srec["actors"] else "UNKNOWN"
             auth_state: AuthSessionState
             if primary_actor == "anonymous":
@@ -477,7 +535,7 @@ class HarObservationCollector(ObservationCollectorAdapter):
                     actor_role_id=primary_actor,
                     assigned_actor_role_id=assigned_actor_role_id,
                     auth_state=auth_state,
-                    auth_state_basis=f"har_offline_import(actors={','.join(srec['actors'])},events={len(srec['events'])})",
+                    auth_state_basis=f"har_offline_import(origin={srec['screen_origin']},actors={','.join(srec['actors'])},events={len(srec['events'])})",
                     visible_api_endpoints=tuple(sorted(srec["api_endpoints"])),
                     cookie_flags=tuple(collected_cookie_flags[:10]),
                 )
@@ -489,6 +547,10 @@ class HarObservationCollector(ObservationCollectorAdapter):
             f"har_version={har_version}",
             f"network_calls_made=0",
             f"reordered_entries={reordered_count}",
+            f"truncated_by_max_steps={truncated_by_max_steps_count}",
+            f"observed_screen_linked={observed_screen_linked_count}",
+            f"synthetic_preassigned_only={synthetic_preassigned_only_count}",
+            f"unknown_screen={unknown_screen_count}",
         ]
         if missing_timestamp_count > 0:
             notes.append(f"missing_timestamps={missing_timestamp_count}")
@@ -509,13 +571,6 @@ class HarObservationCollector(ObservationCollectorAdapter):
         )
         protection_audit = audit_observation_bundle_protection(bundle)
 
-        if skipped_malformed or missing_status_count > 0:
-            completeness_grade = "incomplete_malformed"
-        elif missing_timestamp_count > 0 or unknown_actor_count > 0 or missing_request_id_count > 0:
-            completeness_grade = "partial_with_unknowns"
-        else:
-            completeness_grade = "complete"
-
         report = {
             "provenance": {
                 "source_type": "har_offline_import",
@@ -528,11 +583,13 @@ class HarObservationCollector(ObservationCollectorAdapter):
                 "replay_executed": False,
             },
             "completeness": {
-                "completeness_grade": completeness_grade,
+                "max_steps_applied": effective_limit,
                 "total_raw_entries": len(raw_entries),
+                "processed_entries_count": len(selected_raw_entries),
                 "parsed_events_count": len(events),
                 "skipped_malformed_entries_count": len(skipped_malformed),
                 "skipped_malformed_entries": skipped_malformed,
+                "truncated_by_max_steps_count": truncated_by_max_steps_count,
                 "chronological_order_preserved": True,
                 "out_of_order_entries_reordered_count": reordered_count,
                 "missing_timestamp_count": missing_timestamp_count,
@@ -540,13 +597,20 @@ class HarObservationCollector(ObservationCollectorAdapter):
                 "missing_request_id_count": missing_request_id_count,
                 "missing_response_body_count": missing_response_body_count,
                 "unknown_actor_events_count": unknown_actor_count,
+                "observed_screen_linked_events_count": observed_screen_linked_count,
+                "synthetic_preassigned_only_events_count": synthetic_preassigned_only_count,
+                "unknown_screen_events_count": unknown_screen_count,
                 "incomplete_entries_count": len(incomplete_entries),
             },
             "protection_audit": protection_audit,
-            "screen_workflow_relations": list(screen_api_map.values()),
+            "screen_workflow_relations": list(observed_screen_api_map.values()),
+            "observed_screen_workflow_relations": list(observed_screen_api_map.values()),
+            "synthetic_preassigned_screen_workflow_relations": list(synthetic_screen_api_map.values()),
             "chronological_timeline": timeline_records,
             "bundle": bundle,
         }
+        grade = har_completeness_grade(report["completeness"])
+        report["completeness"].update(completeness_grade=grade, is_complete=grade == "complete")
         self.last_import_report = report
         return report
 
@@ -601,6 +665,7 @@ def build_synthetic_har_from_stack_run(
                         "id": pid,
                         "title": str(st.get("page_title") or f"Screen {rp}"),
                         "_route_path": rp,
+                        "_page_origin": "synthetic_preassigned",
                         "pageTimings": {"onContentLoad": 120, "onLoad": 240},
                     }
                 )
@@ -613,6 +678,7 @@ def build_synthetic_har_from_stack_run(
                     "id": pid,
                     "title": f"Screen {default_route}",
                     "_route_path": default_route,
+                    "_page_origin": "synthetic_preassigned",
                     "pageTimings": {"onContentLoad": 100, "onLoad": 200},
                 }
             )
@@ -622,7 +688,8 @@ def build_synthetic_har_from_stack_run(
             req = ev.get("request") or {}
             resp = ev.get("response") or {}
             cpath = str(req.get("canonical_path") or "/")
-            # 업무 API 경로를 가장 관련 있는 앱 화면 라우트와 매핑
+            ev_initiator = str(ev.get("initiator") or "unknown")
+            # P1-1: 실제 관측된 Referer/내비게이션만 observed로 유지하고, 경로 추정 매핑은 synthetic_preassigned로 분리
             if "/approvals" in cpath or "/decision" in cpath:
                 chosen_route = "/approvals" if "/approvals" in seen_pages else default_route
             elif "/bookings" in cpath or "/schedules" in cpath:
@@ -642,7 +709,8 @@ def build_synthetic_har_from_stack_run(
             req_headers = [{"name": k, "value": v} for k, v in (req.get("redacted_headers") or [])]
             if req.get("request_id") and not any(h["name"].lower() == "x-request-id" for h in req_headers):
                 req_headers.append({"name": "x-request-id", "value": str(req["request_id"])})
-            req_headers.append({"name": "referer", "value": f"http://127.0.0.1:8000{chosen_route}"})
+            # P1-1: 원본에 실제 비어있지 않은 Referer가 없는데 가짜 Referer 헤더를 주입하지 않음(합성 배정은 _synthetic_preassigned_screen으로만 명시)
+            has_real_referer = any(h["name"].lower() == "referer" and str(h.get("value") or "").strip() for h in req_headers)
             if inject_synthetic_redaction_probe_headers and req.get("actor_role_id") not in ("anonymous", "UNKNOWN", None):
                 # 합성 비식별 검증용 더미 자격증명 헤더(임포트 시 반드시 [REDACTED] 처리되어야 함)
                 req_headers.append({"name": "Cookie", "value": "syn_session=syn-sess-dummy123456789"})
@@ -689,8 +757,9 @@ def build_synthetic_har_from_stack_run(
                 "pageref": pageref,
                 "startedDateTime": (base_dt + timedelta(milliseconds=step_ms)).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
                 "time": float(ev.get("latency_ms") or 1.0),
-                "_initiator_kind": str(ev.get("initiator") or "unknown"),
+                "_initiator_kind": ev_initiator,
                 "_observed_actor_role_id": str(req.get("actor_role_id") or "UNKNOWN"),
+                **({"_synthetic_preassigned_screen": chosen_route} if (not has_real_referer and ev_initiator != "navigation") else {}),
                 "request": {
                     "method": str(req.get("method") or "GET"),
                     "url": str(req.get("raw_url") or f"http://127.0.0.1:8000{cpath}"),
@@ -742,17 +811,26 @@ def generate_business_workflow_report(
     *,
     applicable_scope: str | None = None,
     output_dir: str | Path | None = None,
+    runs_root: str | Path | None = None,
     run_id: str | None = None,
 ) -> dict[str, Any]:
     """관측 사실 · 공식 업무 규칙 · 해석 결과(남은 불확실성 포함)를 엄격 분리한 사용자 확인용 업무 흐름 보고서 생성."""
+    with record_run(HAR_REPORT, run_id=run_id, runs_root=runs_root, output_dir=output_dir) as run:
+        return _render_workflow_report(import_result, applicable_scope, run)
+
+
+def _render_workflow_report(
+    import_result: dict[str, Any], applicable_scope: str | None, run: ReportRun,
+) -> dict[str, Any]:
     bundle: NormalizedObservationBundle = import_result["bundle"]
     prov = import_result["provenance"]
     comp = import_result["completeness"]
     prot = import_result["protection_audit"]
-    screens = import_result["screen_workflow_relations"]
+    screens = import_result["observed_screen_workflow_relations"]
+    synthetic_screens = import_result.get("synthetic_preassigned_screen_workflow_relations") or []
     timeline = import_result["chronological_timeline"]
 
-    # 1) 관측 사실 요약 (추측 배제)
+    # 1) 관측 사실 요약 (추측 배제 — P1-2: UNKNOWN은 실제 화면 수에 포함하지 않고 업무 API 화면 연결 수 별도 집계)
     status_counts: dict[str, int] = {}
     actor_counts: dict[str, int] = {}
     api_events = [e for e in bundle.network_events if e.request.canonical_path.startswith("/api/")]
@@ -762,6 +840,15 @@ def generate_business_workflow_report(
         ac = e.request.actor_role_id
         actor_counts[ac] = actor_counts.get(ac, 0) + 1
 
+    real_observed_screens = [s for s in screens if s.get("route_path") != "UNKNOWN" and s.get("screen_origin") != "unknown_unlinked"]
+    unknown_screen_events = sum(len(s.get("events") or []) for s in screens if s.get("route_path") == "UNKNOWN")
+    business_api_screen_linked_count = sum(
+        1
+        for row in timeline
+        if str(row.get("canonical_path") or "").startswith("/api/")
+        and str(row.get("observed_screen_route") or "UNKNOWN") != "UNKNOWN"
+    )
+
     observed_facts = {
         "bundle_id": bundle.bundle_id,
         "bundle_sha256": bundle.compute_bundle_sha256(),
@@ -769,18 +856,35 @@ def generate_business_workflow_report(
         "collector_kind": bundle.collector_kind,
         "total_network_events": len(bundle.network_events),
         "business_api_events_count": len(api_events),
-        "screens_observed_count": len(screens),
+        "screens_observed_count": len(real_observed_screens),
+        "unique_observed_screen_paths": [s["route_path"] for s in real_observed_screens],
+        "observed_screen_linked_events_count": int(comp.get("observed_screen_linked_events_count", 0)),
+        "unknown_screen_events_count": unknown_screen_events,
+        "business_api_screen_linked_events_count": business_api_screen_linked_count,
+        "business_api_screen_link_ratio": f"{business_api_screen_linked_count}/{len(api_events)}",
         "status_code_distribution": dict(sorted(status_counts.items())),
         "observed_actor_distribution": dict(sorted(actor_counts.items())),
         "screens_to_api_summary": [
             {
                 "route_path": s["route_path"],
                 "page_title": s["page_title"],
+                "screen_origin": s.get("screen_origin", "observed"),
                 "actors": s["actors"],
                 "api_endpoints": s["api_endpoints"],
                 "event_count": len(s["events"]),
             }
             for s in screens
+        ],
+        "synthetic_preassigned_screens_summary": [
+            {
+                "route_path": s["route_path"],
+                "page_title": s["page_title"],
+                "screen_origin": "synthetic_preassigned",
+                "actors": s["actors"],
+                "api_endpoints": s["api_endpoints"],
+                "event_count": len(s["events"]),
+            }
+            for s in synthetic_screens
         ],
     }
 
@@ -797,6 +901,14 @@ def generate_business_workflow_report(
     interpretations: list[dict[str, Any]] = []
     uncertainties: list[str] = []
 
+    if comp.get("truncated_by_max_steps_count", 0) > 0:
+        uncertainties.append(
+            f"max_steps({comp.get('max_steps_applied')}) 제한으로 미처리된 항목 {comp['truncated_by_max_steps_count']}건이 있어 전체 흐름 완전성을 보장할 수 없음."
+        )
+    if comp.get("unknown_screen_events_count", 0) > 0:
+        uncertainties.append(
+            f"실제 화면 연결 근거(navigation/referer/관측 pageref)가 부족해 observed_screen_route=UNKNOWN인 이벤트 {comp['unknown_screen_events_count']}건 존재(합성 사전 배정과 분리 기록)."
+        )
     if comp["unknown_actor_events_count"] > 0:
         uncertainties.append(
             f"관측 주체가 확인되지 않은 이벤트 {comp['unknown_actor_events_count']}건(actor=UNKNOWN)이 존재해 주체 기반 권한 해석을 보류함."
@@ -876,8 +988,8 @@ def generate_business_workflow_report(
     }
 
     report_payload = {
-        "run_id": run_id or f"har_workflow_v43_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{uuid.uuid4().hex[:6]}",
-        "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "run_id": run.run_id,
+        "generated_at_utc": utc_now(),
         "provenance": prov,
         "completeness": comp,
         "protection_audit": prot,
@@ -894,11 +1006,11 @@ def generate_business_workflow_report(
         f"- **출처 유형:** `{prov['source_type']}` (`HAR {prov['har_version']}`, 생성기 `{prov['creator_name']} {prov['creator_version']}`)",
         f"- **원본 파일 / SHA-256:** `{prov['source_path']}` (`{prov['source_sha256'][:16]}...`)",
         f"- **오프라인 안전 경계:** 외부 네트워크 요청 `{prov['network_calls_made']}회` · 자동 재전송 `{prov['replay_executed']}` · 비식별 보호 감사 `passed={prot['passed']}` (이슈 `{prot['issues_count']}건`)",
-        f"- **데이터 완전성 등급:** `{comp['completeness_grade']}` (원본 `{comp['total_raw_entries']}`건 → 정규화 `{comp['parsed_events_count']}`건 · 형식 오류 제외 `{comp['skipped_malformed_entries_count']}`건 · 시간 재정렬 `{comp['out_of_order_entries_reordered_count']}`건 · 타임스탬프 누락 `{comp['missing_timestamp_count']}`건 · 주체 `UNKNOWN` `{comp['unknown_actor_events_count']}`건)",
+        f"- **데이터 완전성 등급:** `{comp['completeness_grade']}` (`is_complete={comp.get('is_complete')}` | 전체 입력 `{comp['total_raw_entries']}`건 · 처리 `{comp.get('processed_entries_count', comp['parsed_events_count'])}`건 · 정규화 `{comp['parsed_events_count']}`건 · 형식 오류 제외 `{comp['skipped_malformed_entries_count']}`건 · `max_steps` 제한 미처리 `{comp.get('truncated_by_max_steps_count', 0)}`건 · 시간 재정렬 `{comp['out_of_order_entries_reordered_count']}`건 · 주체 `UNKNOWN` `{comp['unknown_actor_events_count']}`건 · 실제 관측 화면 연결 `{comp.get('observed_screen_linked_events_count', 0)}`건 / 합성 사전 배정만 `{comp.get('synthetic_preassigned_only_events_count', 0)}`건 / 화면 `UNKNOWN` `{comp.get('unknown_screen_events_count', 0)}`건)",
         "",
         "## 1. 관측 사실 (Observed Facts — 추측 배제)",
         f"- **대상 앱 / 번들 해시:** `{observed_facts['target_app_id']}` / `{observed_facts['bundle_sha256'][:16]}...` (`collector_kind={observed_facts['collector_kind']}`)",
-        f"- **관측 건수:** 전체 네트워크 이벤트 `{observed_facts['total_network_events']}`건 (업무 API `{observed_facts['business_api_events_count']}`건) · 관측 화면 `{observed_facts['screens_observed_count']}`개",
+        f"- **관측 건수:** 전체 네트워크 이벤트 `{observed_facts['total_network_events']}`건 (업무 API `{observed_facts['business_api_events_count']}`건) · 실제 고유 관측 화면 `{observed_facts['screens_observed_count']}`개(`{observed_facts['unique_observed_screen_paths']}`, `UNKNOWN` 미포함) · 실제 화면 연결 이벤트 `{observed_facts['observed_screen_linked_events_count']}`건 · `UNKNOWN` 화면 이벤트 `{observed_facts['unknown_screen_events_count']}`건 · 업무 API 화면 연결 `{observed_facts['business_api_screen_link_ratio']}`",
         f"- **HTTP 상태 코드 분포:** `{observed_facts['status_code_distribution']}`",
         f"- **관측 주체 분포:** `{observed_facts['observed_actor_distribution']}`",
         "",
@@ -964,38 +1076,27 @@ def generate_business_workflow_report(
     md_lines.append("")
 
     markdown_text = "\n".join(md_lines)
-    saved_dir: str | None = None
-    if output_dir is not None:
-        odir = Path(output_dir)
-        if odir.exists():
-            raise FileExistsError(f"Refusing to overwrite existing report directory: {odir}")
-        odir.mkdir(parents=True, exist_ok=False)
-        (odir / "manifest.json").write_text(
-            json.dumps(
-                {
-                    "run_id": report_payload["run_id"],
-                    "kind": "v43_track_a_har_offline_workflow_report",
-                    "source_sha256": prov["source_sha256"],
-                    "network_calls_made": 0,
-                    "paid_api_calls": 0,
-                    "created_at_utc": report_payload["generated_at_utc"],
-                },
-                ensure_ascii=False,
-                indent=2,
-            ),
-            encoding="utf-8",
-        )
-        (odir / "normalized_bundle.json").write_text(
-            json.dumps(bundle.model_dump(mode="json"), ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        (odir / "workflow_report.json").write_text(
-            json.dumps(report_payload, ensure_ascii=False, indent=2), encoding="utf-8"
-        )
-        (odir / "workflow_report.md").write_text(markdown_text, encoding="utf-8")
-        saved_dir = str(odir)
+    if run.directory is None:
+        verify_har(report_payload, None, bundle.model_dump(mode="json"))
+    else:
+        manifest = {
+            **run.manifest(report_payload["generated_at_utc"]),
+            "source_sha256": prov["source_sha256"],
+            "network_calls_made": 0,
+            "paid_api_calls": 0,
+        }
+        documents = {
+            "manifest.json": manifest,
+            "normalized_bundle.json": bundle.model_dump(mode="json"),
+            run.format.result: report_payload,
+        }
+        files = {name: json.dumps(doc, ensure_ascii=False, indent=2, allow_nan=False)
+                 for name, doc in documents.items()}
+        files[run.format.markdown] = markdown_text
+        publish_artifacts(run.directory, files)
 
     return {
-        "output_dir": saved_dir,
+        "output_dir": str(run.directory) if run.directory is not None else None,
         "report": report_payload,
         "markdown": markdown_text,
     }
