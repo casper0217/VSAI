@@ -215,7 +215,15 @@ class SkillRouter:
         top_k: int = 2,
         allowed_access_levels: set[str] | None = None,
     ) -> list[RoutedSkill]:
-        """PageSnapshot의 구조적 특징을 질의어로 조합하여 가장 적합한 Skill을 자동 라우팅."""
+        return self.audit_for_snapshot(snapshot, top_k, allowed_access_levels).routed_skills
+
+    def audit_for_snapshot(
+        self,
+        snapshot: PageSnapshot,
+        top_k: int = 2,
+        allowed_access_levels: set[str] | None = None,
+    ) -> SkillDeliveryAuditResult:
+        """Route once and keep the distinction between raw candidates and selected skills."""
         query_parts = [
             snapshot.url,
             snapshot.title,
@@ -236,7 +244,7 @@ class SkillRouter:
         if snapshot.status_code >= 300:
             query_parts.append("exception error redirect unhandled")
 
-        return self.retrieve(
+        return self.retrieve_with_delivery_audit(
             query=" ".join(query_parts),
             top_k=top_k,
             allowed_access_levels=allowed_access_levels,

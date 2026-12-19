@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 
 from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
@@ -8,6 +9,7 @@ from pydantic import BaseModel, Field
 from vsai.configs.settings import LLMConfig
 from vsai.core.ingestor import PageSnapshot
 from vsai.core.skill_loader import Skill
+from vsai.core.report_references import reference_block
 
 
 class LLMRefusalError(RuntimeError):
@@ -40,7 +42,8 @@ class LLMProvider(ABC):
 
     @abstractmethod
     async def analyze_page(
-        self, snapshot: PageSnapshot, relevant_skills: list[Skill] | None = None
+        self, snapshot: PageSnapshot, relevant_skills: list[Skill] | None = None,
+        *, on_context: Callable[[list[str]], None] | None = None,
     ) -> PageAnalysisResult:
         """PageSnapshot과 동적으로 선택된 Skill을 바탕으로 PageAnalysisResult를 반환."""
 
@@ -57,13 +60,12 @@ class OpenAIProvider(LLMProvider):
         self.client = AsyncOpenAI(api_key=config.api_key)
 
     async def analyze_page(
-        self, snapshot: PageSnapshot, relevant_skills: list[Skill] | None = None
+        self, snapshot: PageSnapshot, relevant_skills: list[Skill] | None = None,
+        *, on_context: Callable[[list[str]], None] | None = None,
     ) -> PageAnalysisResult:
         skill_context = ""
-        if relevant_skills:
-            blocks = [
-                f"### [{s.id}] {s.owasp} — {s.title}\n{s.body}" for s in relevant_skills
-            ]
+        blocks = [reference_block(s) for s in relevant_skills or []]
+        if blocks:
             skill_context = (
                 "\n\n[시맨틱 라우터로 선택된 관련 점검 Skill 가이드]\n"
                 + "\n\n".join(blocks)
@@ -100,6 +102,8 @@ class OpenAIProvider(LLMProvider):
         if self.config.temperature is not None:
             kwargs["temperature"] = self.config.temperature
 
+        if on_context is not None:
+            on_context(blocks)
         response = await self.client.beta.chat.completions.parse(**kwargs)
         msg = response.choices[0].message
         if getattr(msg, "refusal", None):

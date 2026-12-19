@@ -198,10 +198,12 @@ def test_dashboard_browser_shows_only_current_totals(tmp_path, monkeypatch, succ
             expect(page.locator("#result-title")).to_contain_text("이전에 저장")
             expect(page.locator("#k-urls")).to_have_text("1")
             expect(page.locator("#result-ai")).to_contain_text("미기록")
+            expect(page.locator("#reference-summary")).to_contain_text("기록되지 않았습니다")
             monkeypatch.setattr(subprocess, "run", worker)
             page.get_by_role("button", name="스캔 시작").click()
             expect(page.locator("#result-title")).to_have_text("점검 중입니다")
             expect(page.locator("#k-urls")).to_have_text("—")
+            expect(page.locator("#reference-panel")).to_be_hidden()
             expect(page.locator("#tb-sitemap")).not_to_contain_text("local-example")
             release.set()
             if success:
@@ -231,6 +233,8 @@ def test_partial_report_matches_the_browser_and_displays_actions(tmp_path):
     from playwright.sync_api import expect, sync_playwright
 
     from vsai.acip.schemas import Evidence, Finding, FindingStatus
+    from vsai.core.report_references import ReferenceReport, PageReferences, Reference, page_digest
+    from vsai.core.skill_loader import Skill
     from vsai.core.ingestor import PageSnapshot
     from vsai.core.report_summary import describe_result
     from vsai.core.reporter import MarkdownReporter
@@ -249,8 +253,13 @@ def test_partial_report_matches_the_browser_and_displays_actions(tmp_path):
                 ai_requested=True, analysis_count=0, report_counts=dict(
                     page_attempts=2, page_failures=1, duplicates=0, comparison_failures=0,
                     limit_reached=False, ai_selected=1, ai_failures=1, ai_refusals=0))
+    skill = Skill(id="mitre_cwe_123", owasp="General", title="예시", body="private-marker", source_path="local")
+    trace = ReferenceReport.build([skill], [PageReferences(
+        page=1, page_sha256=page_digest(data["snapshots"][0]), candidates=2, excluded=1,
+        selected=[Reference.from_skill(skill)], request_built=True, outcome="failed")])
+    data["references"] = trace.model_dump()
     summary = describe_result(data)
-    report = MarkdownReporter(folder).generate([snap], [], [], acip_findings=[finding],
+    report = MarkdownReporter(folder).generate([snap], [], [skill], references=trace, acip_findings=[finding],
                                                acip_evidences={"ev": evidence}, summary=summary)
     publish_result(report, data, ai_requested=True, analysis_count=0)
     text = report.read_text()
@@ -265,6 +274,12 @@ def test_partial_report_matches_the_browser_and_displays_actions(tmp_path):
             for name, sentence in vars(summary).items():
                 field = "detail" if name == "findings" else name
                 expect(page.locator("#result-" + field)).to_have_text(sentence)
+            expect(page.locator("#reference-summary")).to_have_text(trace.display()["summary"])
+            expect(page.locator("#tb-sitemap")).to_contain_text("#1")
+            page.locator("#reference-details summary").click()
+            line = trace.display()["details"][0]
+            expect(page.locator("#reference-lines")).to_have_text(line)
+            assert line in text and "private-marker" not in text
             page.get_by_role("button", name="2. 판정과 근거").click()
             for value in ("판단 보류", claim, action):
                 expect(page.locator("#tb-findings")).to_contain_text(value)

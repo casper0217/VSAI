@@ -7,6 +7,7 @@ from vsai.acip.schemas import Evidence, Finding
 from vsai.core.finding_groups import finding_rows, finding_section
 from vsai.core.ingestor import PageSnapshot
 from vsai.core.llm_client import PageAnalysisResult
+from vsai.core.report_references import ReferenceReport
 from vsai.core.report_summary import ReportSummary
 from vsai.core.session import RoleComparisonResult
 from vsai.core.skill_loader import Skill
@@ -30,6 +31,7 @@ class MarkdownReporter:
         acip_evidences: dict[str, Evidence] | None = None,
         asm_diff: dict | None = None,
         summary: ReportSummary | None = None,
+        references: ReferenceReport | None = None,
     ) -> Path:
         now = datetime.now(timezone.utc)
         filename = f"vsai_report_{now.strftime('%Y%m%d_%H%M%S_%f')}.md"
@@ -38,6 +40,8 @@ class MarkdownReporter:
         findings = acip_findings or []
         evidences = acip_evidences or {}
 
+        if references is not None and references != ReferenceReport.build(skills, references.pages):
+            raise ValueError("Reference counts differ from loaded catalog")
         curated_ids = [s.id for s in skills if not s.id.startswith(("mitre_cwe_", "cisa_kev_"))]
         kb_count = len(skills) - len(curated_ids)
         skill_summary = ", ".join(curated_ids[:10]) or "없음"
@@ -50,6 +54,7 @@ class MarkdownReporter:
             "# VSAI / ACIP v3.1 웹 보안 점검 리포트",
             "",
             *([summary.markdown(), ""] if summary else []),
+            *([references.markdown(), ""] if references else []),
             finding_section(finding_rows(findings, evidences)),
             "",
             "## 2. 페이지별 응답 기록",
@@ -58,19 +63,19 @@ class MarkdownReporter:
             f"- **저장된 페이지 기록:** {len(snapshots)}건",
             f"- **전체 판정 기록:** {len(findings)}건",
             f"- **AI 분석 결과 수:** {len(analyses)}건",
-            f"- **로드된 Skill 모듈 (총 {len(skills)}개):** {skill_summary}",
+            *([] if references else [f"- **로드된 Skill 모듈 (총 {len(skills)}개):** {skill_summary}"]),
             "",
             "---",
             "",
-            "| URL | HTTP | 누락 헤더 수 | 폼 수 | Discovery 점수 | 비고 |",
-            "| :--- | :---: | :---: | :---: | :---: | :--- |",
+            "| 번호 | URL | HTTP | 누락 헤더 수 | 폼 수 | Discovery 점수 | 비고 |",
+            "| ---: | :--- | :---: | :---: | :---: | :---: | :--- |",
         ]
 
-        for snap in snapshots:
+        for number, snap in enumerate(snapshots, 1):
             score_val = scores.get(snap.url, 0.0)
             note = "Soft 404 (제외)" if snap.is_soft_404 else (snap.title[:30] or "-")
             lines.append(
-                f"| `{snap.url}` | `{snap.status_code}` | {len(snap.missing_security_headers)} "
+                f"| #{number} | `{snap.url}` | `{snap.status_code}` | {len(snap.missing_security_headers)} "
                 f"| {len(snap.forms)} | {score_val:+.1f} | {note} |"
             )
 

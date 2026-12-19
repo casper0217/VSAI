@@ -44,6 +44,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   .result dl[hidden] { display:none; }
   .result dt { color:var(--muted); font-size:12px; font-weight:600; }
   .result dd { margin:3px 0 0; line-height:1.55; font-size:14px; }
+  #reference-panel { margin-top:12px; padding-top:10px; border-top:1px solid #334155; }
+  #reference-panel summary { color:var(--accent); cursor:pointer; font-size:13px; }
+  #reference-lines { font-size:13px; line-height:1.65; padding-left:20px; }
+  #reference-panel strong { color:var(--muted); font-size:12px; }
   #result-action { color:#bae6fd; }
   @media (max-width:720px){
     .result dl { grid-template-columns:1fr; }
@@ -113,6 +117,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div><dt>AI 분석</dt><dd id="result-ai"></dd></div>
       <div><dt>다음 조치</dt><dd id="result-action"></dd></div>
     </dl>
+    <div id="reference-panel" hidden>
+      <strong>AI 참고 자료</strong>
+      <p id="reference-summary"></p>
+      <details id="reference-details">
+        <summary>페이지별 선택 자료 확인</summary>
+        <ul id="reference-lines"></ul>
+      </details>
+    </div>
   </section>
   <div class="grid">
     <div class="card"><div class="kpi-label">보고서에 기록된 경로</div><div class="kpi-val" id="k-urls">-</div></div>
@@ -135,7 +147,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       <div class="card">
         <h3 style="margin-top:0">기록된 페이지</h3>
         <table>
-          <thead><tr><th>URL</th><th>HTTP</th><th>누락헤더</th><th>폼</th><th>점수</th></tr></thead>
+          <thead><tr><th>번호</th><th>URL</th><th>HTTP</th><th>누락헤더</th><th>폼</th><th>점수</th></tr></thead>
           <tbody id="tb-sitemap"></tbody>
         </table>
       </div>
@@ -276,6 +288,18 @@ function showResult(scan) {
   for (const field of ['scope', 'limits', 'ai', 'action']) {
     document.getElementById('result-' + field).textContent = summary?.[field] || '';
   }
+  const refs = ready ? info.references : null;
+  document.getElementById('reference-panel').hidden = !ready;
+  document.getElementById('reference-summary').textContent = refs?.summary ||
+    (ready ? '이 보고서에는 페이지별 참고 자료 사용 내역이 기록되지 않았습니다.' : '');
+  const details = document.getElementById('reference-details');
+  details.hidden = !refs?.details.length;
+  details.open = false;
+  document.getElementById('reference-lines').replaceChildren(...(refs?.details || []).map(line => {
+    const item = document.createElement('li');
+    item.textContent = line;
+    return item;
+  }));
   document.getElementById('result-meta').textContent = info.saved_at ?
     `결과 파일 수정 시각 ${new Date(info.saved_at).toLocaleString('ko-KR')}` : '';
   for (const [id, field] of [['urls','snapshots'], ['findings','findings'], ['roles','role_comparisons']]) {
@@ -316,15 +340,29 @@ async function loadAll() {
   if (scan.result_info.state === 'running') refreshTimer = setTimeout(loadAll, 1200);
 
   const sm = document.getElementById('tb-sitemap');
-  sm.innerHTML = LATEST.snapshots.map((s, i) =>
-    `<tr class="clickable" onclick="showHeaders(${i})">
-      <td>${s.url}${s.is_soft_404 ? ' <span class="badge b-low">Soft404</span>' : ''}</td>
-      <td>${s.status_code}</td>
-      <td>${(s.missing_security_headers || []).length}</td>
-      <td>${s.forms_count || 0}</td>
-      <td>${s.score ?? "—"}</td>
-    </tr>`
-  ).join('') || '<tr><td colspan="5">표시할 페이지 기록이 없습니다.</td></tr>';
+  sm.replaceChildren();
+  LATEST.snapshots.forEach((s, i) => {
+    const row = sm.insertRow();
+    row.className = 'clickable';
+    row.onclick = () => showHeaders(i);
+    row.insertCell().textContent = `#${i + 1}`;
+    const url = row.insertCell();
+    url.textContent = s.url;
+    if (s.is_soft_404) {
+      const badge = document.createElement('span');
+      badge.className = 'badge b-low';
+      badge.textContent = 'Soft404';
+      url.append(' ', badge);
+    }
+    for (const value of [s.status_code, (s.missing_security_headers || []).length, s.forms_count || 0, s.score ?? '—']) {
+      row.insertCell().textContent = value;
+    }
+  });
+  if (!LATEST.snapshots.length) {
+    const empty = sm.insertRow().insertCell();
+    empty.colSpan = 6;
+    empty.textContent = '표시할 페이지 기록이 없습니다.';
+  }
 
   renderFindings();
 

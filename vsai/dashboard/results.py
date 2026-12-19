@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from vsai.core.finding_groups import HEADING, finding_section, group_indices
+from vsai.core.report_references import HEADING as REFERENCE_HEADING, ReferenceReport
 from vsai.core.report_summary import describe_result, usable_page
 
 
@@ -23,6 +24,13 @@ def _matches_summary(document: dict, markdown: bytes) -> bool:
             return False
         body = body[len(summary):]
     elif body.startswith("## 한눈에 보는 점검 결과".encode()):
+        return False
+    if "references" in document:
+        section = ReferenceReport.checked(document).markdown().encode() + b"\n\n"
+        if not body.startswith(section):
+            return False
+        body = body[len(section):]
+    elif body.startswith(REFERENCE_HEADING.encode()):
         return False
     if body.startswith(HEADING.encode()):
         expected = finding_section(document["findings"]).encode() + b"\n\n"
@@ -91,7 +99,7 @@ def read_result(folder: Path, phase: str = "idle", run_id: str | None = None) ->
         return _empty("invalid")
 
     # Legacy reports lack a digest. Only show them as previously saved data.
-    if phase == "finished" or "report_sha256" in data or "run_id" in data or "report_counts" in data:
+    if phase == "finished" or any(k in data for k in ("report_sha256", "run_id", "report_counts", "references")):
         name = data.get("report_name")
         if not isinstance(name, str) or Path(name).name != name or not name.endswith(".md"):
             return _empty("invalid")
@@ -108,6 +116,8 @@ def read_result(folder: Path, phase: str = "idle", run_id: str | None = None) ->
             return _empty("unverified")
     info = {"finding_groups": groups, "state": "current" if phase == "finished" else "saved",
             "saved_at": saved_at.isoformat(), "summary": asdict(describe_result(data))}
+    if "references" in data:
+        info["references"] = ReferenceReport.checked(data).display()
     if not any(map(usable_page, data["snapshots"])):
         info["state"] = "no_data"
     data["result_info"] = info

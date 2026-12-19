@@ -78,8 +78,15 @@ def test_product_report_uses_actual_recorded_outcomes(tmp_path, monkeypatch):
 
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(main, "load_dotenv", lambda: None)
-    monkeypatch.setattr(main, "SkillLoader", Mock(return_value=Mock(load_all=lambda **kw: [])))
-    monkeypatch.setattr(main, "SkillRouter", Mock(return_value=Mock(retrieve_for_snapshot=lambda *a, **k: [])))
+    from vsai.core.skill_loader import Skill
+    from vsai.core.report_references import Reference
+
+    skill = Skill(id="a02_security_misconfig", owasp="General", title="예시", body="private-marker",
+                  source_path="/private-marker")
+    monkeypatch.setattr(main, "SkillLoader", Mock(return_value=Mock(load_all=lambda **kw: [skill])))
+    router = main.SkillRouter([skill])
+    monkeypatch.setattr(router.store, "search", lambda **kw: [("stale-id", 1.0), (skill.id, 0.5)])
+    monkeypatch.setattr(main, "SkillRouter", Mock(return_value=router))
     monkeypatch.setattr(main, "SessionManager", Mock(return_value=Mock(
         roles=[], compare_access=AsyncMock(side_effect=ValueError("private-marker")))))
     monkeypatch.setattr(main, "ASMDiffScanner", Mock(return_value=Mock(record_and_diff=lambda **kw: {"has_previous": False})))
@@ -96,9 +103,16 @@ def test_product_report_uses_actual_recorded_outcomes(tmp_path, monkeypatch):
                   fetch_url=AsyncMock(side_effect=[*pages[:3], pages[0], pages[4], OSError("private-marker")]),
                   check_soft_404=lambda p: p.is_soft_404, close_browser=AsyncMock())
     monkeypatch.setattr(main, "WebIngestor", Mock(return_value=source))
-    provider = Mock(analyze_page=AsyncMock(side_effect=[
-        main.PageAnalysisResult(url=pages[0].url, summary="모의 설명"),
-        main.LLMRefusalError("private-marker"), RuntimeError("private-marker")]))
+    # Keep the actual request builder, replacing only the SDK boundary.
+    provider = object.__new__(main.OpenAIProvider)
+    provider.config = SimpleNamespace(model="mock", temperature=None)
+    provider.client = Mock()
+    def reply(parsed=None, refusal=None):
+        return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(parsed=parsed, refusal=refusal))])
+
+    parse = AsyncMock(side_effect=[reply(main.PageAnalysisResult(url=pages[0].url, summary="모의 설명")),
+                                   reply(refusal="private-marker"), RuntimeError("private-marker")])
+    provider.client.beta.chat.completions.parse = parse
     monkeypatch.setattr(main, "OpenAIProvider", Mock(return_value=provider))
     asyncio.run(main.run(nodes[0].url, None, None, None, 6, 3, False, False, False))
     folder = tmp_path / "reports"
@@ -112,6 +126,17 @@ def test_product_report_uses_actual_recorded_outcomes(tmp_path, monkeypatch):
         assert part in summary["limits"]
     assert "결과 1건, 요청 실패 1건, 응답 거절 1건" in summary["ai"]
     assert "private-marker" not in text and "생략되었습니다" not in text
+    trace = data["references"]
+    assert trace["internal"] == 1 and len(trace["pages"]) == parse.await_count == 3
+    assert "private-marker" not in json.dumps(trace) and "stale-id" not in json.dumps(trace)
+    assert [p["outcome"] for p in trace["pages"]] == ["result", "refused", "failed"]
+    assert [p["page"] for p in trace["pages"]] == [1, 2, 3]
+    for request, page in zip(parse.await_args_list, trace["pages"]):
+        assert page["request_built"] and page["selected"] == [Reference.from_skill(skill).model_dump()]
+        assert "private-marker" in request.kwargs["messages"][0]["content"]
+        assert page["candidates"] == 2 and page["excluded"] == 1
+    assert "검색 후보 6건, AI 요청에 포함 3건(1종)" in text
+    assert all(line in text for line in data["result_info"]["references"]["details"])
     path = folder / "latest_scan.json"
     original = json.loads(path.read_bytes())
     original["report_counts"].update(ai_failures=0, ai_refusals=2)

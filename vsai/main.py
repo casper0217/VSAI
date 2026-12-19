@@ -21,6 +21,7 @@ from vsai.core.guardrail import Guardrail
 from vsai.core.ingestor import PageSnapshot, WebIngestor
 from vsai.core.llm_client import LLMRefusalError, OpenAIProvider, PageAnalysisResult
 from vsai.core.reporter import MarkdownReporter
+from vsai.core.report_references import PageReferences, Reference, ReferenceReport, page_digest, reference_block
 from vsai.core.report_summary import ReportCounts, describe_result
 from vsai.core.session import RoleComparisonResult, SessionManager
 from vsai.core.skill_loader import SkillLoader
@@ -260,47 +261,58 @@ async def run(
         raise ValueError("--url 또는 --har 중 하나를 지정해야 합니다.")
 
     # ── 2단계: 선별 LLM 심층 분석 (asyncio.gather 병렬 처리 — 속도 대폭 단축) ──
-    valid_snaps = [s for s in snapshots if not s.is_soft_404]
-    valid_snaps.sort(key=lambda s: discovery_scores.get(s.url, 0.0), reverse=True)
+    valid_pages = [(i, s) for i, s in enumerate(snapshots, 1) if not s.is_soft_404]
+    valid_pages.sort(key=lambda pair: discovery_scores.get(pair[1].url, 0.0), reverse=True)
 
+    page_references: list[PageReferences] = []
     if skip_llm or llm is None:
         print("\n=== [2단계] --skip-llm 옵션으로 LLM 심층 분석을 생략합니다. ===")
     else:
-        targets = valid_snaps[:analyze_top]
+        targets = valid_pages[:analyze_top]
         ai_selected = len(targets)
         print(
             f"\n=== [2단계] 상위 {len(targets)}개 핵심 경로 병렬 LLM 심층 분석 (시맨틱 라우터 연동) ==="
         )
         sem = asyncio.Semaphore(3)
 
-        async def _analyze_one(idx: int, snap: PageSnapshot) -> PageAnalysisResult | None:
+        async def _analyze_one(page: int, snap: PageSnapshot) -> tuple[PageAnalysisResult | None, PageReferences]:
             nonlocal ai_failures, ai_refusals
-            routed = skill_router.retrieve_for_snapshot(snap, top_k=2)
-            print(
-                f"[심층 분석 {idx}/{len(targets)}] {snap.url} "
-                f"(점수={discovery_scores.get(snap.url, 0.0):+.1f}, "
-                f"Skill={[(r.skill.id, r.score) for r in routed]})"
-            )
+            audit = None
+            selected = []
+            selected_refs = []
+            built = False
+            result = None
+
+            def record_context(blocks: list[str]) -> None:
+                nonlocal built
+                if blocks != [reference_block(skill) for skill in selected]:
+                    raise ValueError("Model context differs from selected references")
+                built = True
+
             async with sem:
                 try:
-                    return await llm.analyze_page(
-                        snap, relevant_skills=[r.skill for r in routed]
-                    )
-                except LLMRefusalError as exc:
+                    audit = skill_router.audit_for_snapshot(snap, top_k=2)
+                    selected = [hit.skill for hit in audit.routed_skills]
+                    selected_refs = [Reference.from_skill(s) for s in selected]
+                    result = await llm.analyze_page(snap, relevant_skills=selected, on_context=record_context)
+                    outcome = "result"
+                except LLMRefusalError:
                     ai_refusals += 1
-                    print(f"  └─ [정책 거부] {exc}")
-                    guardrail.record_audit("LLM_REFUSED", snap.url, error=str(exc))
-                    return None
+                    outcome = "refused"
+                    guardrail.record_audit("LLM_REFUSED", snap.url)
                 except Exception as exc:
                     ai_failures += 1
-                    print(f"  └─ [경고] LLM 분석 실패({type(exc).__name__}: {exc})")
-                    guardrail.record_audit("LLM_ERROR", snap.url, error=str(exc))
-                    return None
+                    outcome = "failed"
+                    guardrail.record_audit("LLM_ERROR", snap.url, error=type(exc).__name__)
+            return result, PageReferences(
+                page=page, page_sha256=page_digest(vars(snap)),
+                candidates=audit.raw_hits_count if audit else None,
+                excluded=audit.dropped_count if audit else 0,
+                selected=selected_refs, request_built=built, outcome=outcome,
+            )
 
-        parallel_results = await asyncio.gather(
-            *(_analyze_one(idx, snap) for idx, snap in enumerate(targets, start=1))
-        )
-        for res in parallel_results:
+        for res, refs in await asyncio.gather(*(_analyze_one(i, s) for i, s in targets)):
+            page_references.append(refs)
             if res is not None:
                 analyses.append(res)
                 print(json.dumps(res.model_dump(), ensure_ascii=False, indent=2))
@@ -310,7 +322,7 @@ async def run(
         finding_sigs = [f"{f.cwe_id}|{f.status.value}|{f.asset_id}" for f in acip_findings]
         asm_diff = asm_diff_scanner.record_and_diff(
             target_url=url,
-            discovered_urls=[s.url for s in valid_snaps],
+            discovered_urls=[s.url for _, s in valid_pages],
             finding_signatures=finding_sigs,
         )
         if asm_diff["has_previous"]:
@@ -326,7 +338,9 @@ async def run(
         limit_reached=not har and page_attempts > 0 and page_attempts == crawl_limit,
         ai_selected=ai_selected, ai_failures=ai_failures, ai_refusals=ai_refusals,
     )
+    references = ReferenceReport.build(skills, page_references)
     scan_artifact = {
+        "references": references.model_dump(),
         "report_counts": counts.model_dump(),
         "ai_requested": not skip_llm,
         "analysis_count": len(analyses),
@@ -359,6 +373,7 @@ async def run(
         acip_evidences=evidence_engine.evidences,
         asm_diff=asm_diff,
         summary=describe_result(scan_artifact),
+        references=references,
     )
 
     publish_result(report_path, scan_artifact, ai_requested=not skip_llm, analysis_count=len(analyses))
