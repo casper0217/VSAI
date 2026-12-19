@@ -93,8 +93,19 @@ def _facts(layout: ReportFormat, result: dict) -> tuple[str, int]:
     passed = result["overall_passed"]
     if type(passed) is not bool or matched + missing > observed:
         raise ValueError("Inconsistent local counts")
+    detail = "메서드·경로·응답 상태 대조는 미측정입니다."
+    if "audit_fields_matched_count" in data:
+        detail = (f"메서드·경로·응답 상태 대조는 일치 {_count(data, 'audit_fields_matched_count')}건, "
+                  f"불일치 {_count(data, 'audit_fields_mismatch_count')}건, "
+                  f"확인 불가 {_count(data, 'audit_fields_unverified_count')}건입니다.")
     facts = (f"업무 요청 {observed}건 중 감사 기록과 일치한 고유 요청 ID는 {matched}개입니다. "
-             f"요청 ID 누락은 {missing}건입니다. 종합 검사 결과는 {'통과' if passed else '실패'}입니다.")
+             f"요청 ID 누락은 {missing}건입니다. {detail} 종합 검사 결과는 {'통과' if passed else '실패'}입니다.")
+    browser = result.get("normal_business_completeness", {}).get("playwright_react_spa", {})
+    health = browser.get("browser_health")
+    if health is not None:
+        facts += (f" 브라우저에서 콘솔 경고 {_count(health, 'console_warnings')}건, "
+                  f"콘솔 오류 {_count(health, 'console_errors')}건, "
+                  f"미처리 예외 {_count(health, 'uncaught_page_errors')}건이 기록됐습니다.")
     return facts, observed
 
 

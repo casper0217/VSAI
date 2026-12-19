@@ -394,12 +394,46 @@ class SharedReactTsFrontendAdapter(SharedStaticSpaFrontendAdapter):
         super().__init__(frontend_dir, frontend_framework="react_ts")
 
 
+def format_browser_health(counts: dict[str, int] | None) -> str:
+    """Report independent counts without inferring a workflow failure."""
+    if counts is None:
+        return "미측정"
+    return (
+        f"경고 {counts['console_warnings']} · 오류 {counts['console_errors']} · "
+        f"미처리 예외 {counts['uncaught_page_errors']}"
+    )
+
+
+def _status_trace_failures(
+    trace: Any,
+    required_keys: tuple[str, ...] | None,
+    contract: tuple[tuple[str, str], ...] | None,
+) -> tuple[list[str], list[str]]:
+    """스택들이 같은 잘못된 상태를 기록해도 업무 규칙으로 판별한다."""
+    if contract is None:
+        return [], []
+    expected = dict(contract)
+    if (
+        not expected or len(expected) != len(contract)
+        or any(not key.strip() or not value.strip() for key, value in contract)
+        or (required_keys is not None and set(expected) != set(required_keys))
+    ):
+        return ["invalid_status_trace_contract"], []
+    mismatches = [
+        key for key, value in contract
+        if not isinstance(trace, dict) or trace.get(key) != value
+    ]
+    return (["business_status_trace_mismatch"] if mismatches else []), mismatches
+
+
 def evaluate_domain_verification_gate(
     domain_summary: dict[str, Any],
     *,
+    require_audit_event_match: bool = False,
     expected_http_keys: tuple[str, ...] | None = None,
     expected_spa_keys: tuple[str, ...] | None = None,
     expected_trace_keys: tuple[str, ...] | None = None,
+    expected_status_trace: tuple[tuple[str, str], ...] | None = None,
 ) -> dict[str, Any]:
     """정상 업무(필수 HTTP·SPA 키)·관측 보호·감사 프라이버시·양방향 요청 ID 완전성·중복(양측)·사용자 정확성·상태 전이·초기화 계보를 모두 반영하는 종합 판정(v4.3 보완).
 
@@ -480,6 +514,11 @@ def evaluate_domain_verification_gate(
         )
     if not trace_ok:
         failed_gates.append("playwright_status_trace_empty_or_incomplete")
+
+    trace_failures, mismatches = _status_trace_failures(
+        status_trace, expected_trace_keys, expected_status_trace
+    )
+    failed_gates.extend(trace_failures)
 
     # 2) 관측 번들 보호 결과
     bundles_count = int(dc.get("bundles_count") or 0)
@@ -612,7 +651,24 @@ def evaluate_domain_verification_gate(
         "observed_actor_accuracy_passed": actor_ok,
         "reset_and_runtime_metadata_consistent": reset_meta_ok,
     }
+    # Older summaries did not measure these fields. The current Stack A writer requires them.
+    if require_audit_event_match or "audit_fields_matched_count" in corr:
+        event_match = (
+            biz_obs > 0
+            and type(corr.get("business_api_observed_events_count")) is int
+            and all(type(corr.get(key)) is int and corr[key] == expected for key, expected in (
+                ("audit_fields_matched_count", biz_obs),
+                ("audit_fields_mismatch_count", 0),
+                ("audit_fields_unverified_count", 0),
+            ))
+        )
+        gates["audit_event_match_passed"] = event_match
+        if not event_match:
+            failed_gates.append("audit_event_mismatch_or_unverified")
+    if expected_status_trace is not None:
+        gates["business_status_trace_matches"] = not trace_failures
     return {
+        "status_trace_mismatches": mismatches,
         "gates": gates,
         "failed_gates": failed_gates,
         "overall_passed": len(failed_gates) == 0,
@@ -623,6 +679,7 @@ def evaluate_stacks_logical_equivalence(
     stack_summaries: dict[str, dict[str, Any]],
     *,
     required_trace_keys: tuple[str, ...],
+    expected_status_trace: tuple[tuple[str, str], ...] | None = None,
 ) -> dict[str, Any]:
     """다중 기술 스택(A/B 또는 A/B/C)의 논리적 업무 결과 동일성을 검증한다([3-3]).
 
@@ -659,6 +716,8 @@ def evaluate_stacks_logical_equivalence(
         ru = s.get("resource_usage") or {}
 
         trace = nb.get("playwright_status_trace")
+        trace_failures, _ = _status_trace_failures(trace, required_trace_keys, expected_status_trace)
+        failed_reasons.extend(f"{name}:{reason}" for reason in trace_failures)
         if not isinstance(trace, dict) or len(trace) == 0:
             all_traces_non_empty = False
             per_stack_traces[name] = {}

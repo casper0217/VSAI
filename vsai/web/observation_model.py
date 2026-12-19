@@ -564,6 +564,7 @@ def correlate_observation_with_audit_events(
     observed_business_req_ids: list[str] = []
     sanitized_records: list[dict[str, Any]] = []
 
+    fields_matched = fields_mismatched = 0
     non_auth_business_checked = 0
     non_auth_actor_matched = 0
     non_auth_actor_mismatched = 0
@@ -591,6 +592,19 @@ def correlate_observation_with_audit_events(
                     observed_business_req_ids.append(rid)
 
             audit_row = audit_by_req_id.get(rid) if rid else None
+            # Compare before discarding the server row. A repeated ID cannot identify a unique event.
+            fields_match: bool | None = None
+            if not is_health and audit_row is not None and sqlite_req_id_counter[rid] == 1:
+                fields_match = (
+                    audit_row.get("method") == ev.request.method
+                    and audit_row.get("path") == cpath
+                    and type(audit_row.get("status_code")) is int
+                    and audit_row["status_code"] == ev.response.final_status_code
+                )
+                if fields_match:
+                    fields_matched += 1
+                else:
+                    fields_mismatched += 1
             obs_actor = ev.request.actor_role_id
             sql_actor = (
                 redact_inline_secrets_and_pii(str(audit_row.get("actor_role_id", "")))
@@ -641,6 +655,7 @@ def correlate_observation_with_audit_events(
                         else ("auth_transition" if is_auth_transition else "normal_business")
                     ),
                     "matched_in_sqlite_audit": audit_row is not None,
+                    "audit_fields_match": fields_match,
                     "sqlite_audit_actor_role_id": sql_actor,
                     "actor_matches_sqlite_audit": actor_matched,
                     "sqlite_audit_policy_version": (
@@ -673,6 +688,9 @@ def correlate_observation_with_audit_events(
         "non_target_static_or_page_events_count": non_target_count,
         "healthcheck_observed_events_count": healthcheck_observed_count,
         "business_api_observed_events_count": business_observed_count,
+        "audit_fields_matched_count": fields_matched,
+        "audit_fields_mismatch_count": fields_mismatched,
+        "audit_fields_unverified_count": business_observed_count - fields_matched - fields_mismatched,
         "missing_request_id_count": missing_req_id_count,
         "duplicate_request_id_count": observed_duplicate_req_id_count,
         "observed_duplicate_request_id_count": observed_duplicate_req_id_count,

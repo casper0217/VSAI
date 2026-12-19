@@ -21,19 +21,22 @@ from typing import Any
 import httpx
 
 from vsai.arena.environments.stack_a.blueprint import build_default_stack_a_blueprint
-from vsai.arena.environments.stack_a.common_runtime import evaluate_domain_verification_gate
+from vsai.arena.environments.stack_a.common_runtime import (
+    evaluate_domain_verification_gate,
+    format_browser_health,
+)
 from vsai.arena.environments.stack_a.database import SYNTHETIC_USERS
 from vsai.arena.environments.stack_a.lifecycle import DEFAULT_STACK_A_FRONTEND_DIST, StackALifecycleManager
 from vsai.arena.environments.stack_contracts import DEFAULT_V43_STACK_CATALOG
 from vsai.web.collectors import HttpxObservationCollector, PlaywrightObservationCollector
+from vsai.web.observation_export import write_protected_run
+from vsai.web.report_run import DEFAULT_RUNS_ROOT, LOCAL_REPORT, ReportRun, load_run_result, record_run, utc_now
 from vsai.web.observation_model import (
     NormalizedApplicationState,
     NormalizedObservationBundle,
     audit_observation_bundle_protection,
     correlate_observation_with_audit_events,
 )
-
-DEFAULT_RUNS_ROOT = Path("reports/runs")
 
 REQUIRED_DOMAIN1_HTTP_CHECKS: tuple[str, ...] = (
     "anon_blocked_401",
@@ -94,11 +97,6 @@ def evaluate_required_checks(checks: dict[str, bool], required_keys: tuple[str, 
         "failed_keys": failed,
         "all_passed": len(missing) == 0 and len(failed) == 0,
     }
-
-
-def _new_run_id() -> str:
-    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    return f"stack_a_v43_normal_pilot_{ts}_{uuid.uuid4().hex[:6]}"
 
 
 def _dir_size_bytes(path: Path) -> int:
@@ -449,10 +447,13 @@ def _run_playwright_react_spa_workflow(
         "required_check_summary": eval_res,
         "all_passed": eval_res["all_passed"],
         "network_events_count": len(bundle.network_events),
+        "browser_health": bundle.browser_health.model_dump() if bundle.browser_health is not None else None,
         "application_states_count": len(bundle.application_states),
         "visited_routes": sorted({s.route_path for s in bundle.application_states}),
-        "observed_session_storage_keys": sorted({k for s in bundle.application_states for k in s.session_storage_key_names}),
-        "observed_local_storage_keys": sorted({k for s in bundle.application_states for k in s.local_storage_key_names}),
+        "storage_counts_by_snapshot": [
+            state.storage_counts.model_dump() if state.storage_counts is not None else None
+            for state in bundle.application_states
+        ],
     }, bundle
 
 
@@ -464,11 +465,14 @@ def run_stack_a_v43_normal_pilot(
     alt_seed: int = 4302,
 ) -> dict[str, Any]:
     """v4.3 Stack A 도메인 1 정상 업무 합성 웹 앱 종합 실측 파일럿."""
-    effective_run_id = run_id or _new_run_id()
-    run_dir = Path(runs_root) / effective_run_id
-    if run_dir.exists():
-        raise FileExistsError(f"Refusing to overwrite existing run directory: {run_dir}")
-    run_dir.mkdir(parents=True, exist_ok=False)
+    with record_run(LOCAL_REPORT, run_id=run_id, runs_root=runs_root) as run:
+        return _execute_normal_pilot(run, seed, alt_seed)
+
+
+def _execute_normal_pilot(run: ReportRun, seed: int, alt_seed: int) -> dict[str, Any]:
+    effective_run_id = run.run_id
+    run_dir = run.directory
+    assert run_dir is not None
 
     blueprint = build_default_stack_a_blueprint()
     stack_a = next(s for s in DEFAULT_V43_STACK_CATALOG if s.stack_id == "stack_a_react_ts_fastapi_sqlite")
@@ -606,6 +610,7 @@ def run_stack_a_v43_normal_pilot(
     }
     verification_gate = evaluate_domain_verification_gate(
         gate_view,
+        require_audit_event_match=True,
         expected_http_keys=REQUIRED_DOMAIN1_HTTP_CHECKS,
         expected_spa_keys=REQUIRED_DOMAIN1_SPA_CHECKS,
         expected_trace_keys=REQUIRED_DOMAIN1_TRACE_KEYS,
@@ -613,7 +618,7 @@ def run_stack_a_v43_normal_pilot(
 
     result: dict[str, Any] = {
         "run_id": effective_run_id,
-        "generated_at_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "generated_at_utc": utc_now(),
         "stack_id": stack_a.stack_id,
         "blueprint_id": blueprint.blueprint_id,
         "seed": seed,
@@ -670,40 +675,22 @@ def run_stack_a_v43_normal_pilot(
     }
 
     manifest = {
-        "run_id": effective_run_id,
-        "kind": "v43_stack_a_normal_business_pilot",
+        **run.manifest(result["generated_at_utc"]),
         "stack_id": stack_a.stack_id,
         "blueprint_id": blueprint.blueprint_id,
         "seed": seed,
         "alt_seed": alt_seed,
         "paid_api_calls": 0,
         "pid": os.getpid(),
-        "created_at_utc": result["generated_at_utc"],
-        "artifacts": [
-            "manifest.json",
-            "result.json",
-            "sanitized_observation_bundles.json",
-            "sanitized_audit_correlation.json",
-            "report.md",
-        ],
     }
-
-    (run_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
-    (run_dir / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
-    (run_dir / "sanitized_observation_bundles.json").write_text(
-        json.dumps([b.model_dump(mode="json") for b in all_bundles], ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
-    (run_dir / "sanitized_audit_correlation.json").write_text(
-        json.dumps(audit_corr, ensure_ascii=False, indent=2),
-        encoding="utf-8",
-    )
 
     cs = audit_corr["summary"]
     report_lines = [
         f"# VSAI v4.3 Stack A 도메인 1 정상 업무 합성 웹 앱 실측 보고서 ({effective_run_id})",
         "",
         "## 1. 실행 개요 및 범위",
+        f"- **종합 검사:** {'통과' if result['overall_passed'] else '실패'}",
+        f"- **실패 항목:** {', '.join(verification_gate['failed_gates']) or '없음'}",
         f"- **스택:** `{stack_a.stack_id}` (`React + TypeScript + FastAPI + SQLite`)",
         f"- **청사진:** `{blueprint.blueprint_id}` (seed={seed}, alt_seed={alt_seed}, 로컬 127.0.0.1 격리, 유료 API 호출=0회)",
         f"- **프론트엔드 실제 빌드 번들 서빙:** `{result['frontend_bundle_ready']}` (`{dist_size_bytes:,}` bytes)",
@@ -712,11 +699,14 @@ def run_stack_a_v43_normal_pilot(
         "## 2. 정상 업무 기능 완성도 (P0-1 부정 대조군 포함)",
         f"- **다중 역할 HTTP 워크플로 (5개 합성 계정):** `{httpx_summary['all_passed']}` ({sum(httpx_summary['checks'].values())}/{len(httpx_summary['checks'])} 통과)",
         f"- **실제 Chromium(Playwright) + React+TS SPA:** `{pw_summary['all_passed']}` ({pw_summary['required_check_summary']['passed_count']}/{pw_summary['required_check_summary']['required_count']} 필수 항목 통과)",
+        f"- **브라우저 콘솔과 페이지:** {format_browser_health(pw_summary.get('browser_health'))}",
         f"  - 상태 추적(전용 배지 vs SQLite): 생성 `{pw_summary['status_trace']['after_create_ui']}`/`{pw_summary['status_trace']['after_create_sqlite']}` → 미변경 새로고침 `{pw_summary['status_trace']['unchanged_reload_ui']}`/`{pw_summary['status_trace']['unchanged_reload_sqlite']}` → 변경 후 새로고침 `{pw_summary['status_trace']['after_update_reload_ui']}`/`{pw_summary['status_trace']['after_update_reload_sqlite']}`",
         "",
         "## 3. 데이터 계약 정합성 및 감사 대조 (P0-2 · P1-2)",
         f"- **관측 보호 감사:** `{all_bundles_protected}` ({len(bundle_audits)}/{len(bundle_audits)} 번들 통과, 이슈 0건)",
         f"- **요청 ID 대조 분리:** 전체 관측 `{cs['total_observed_events_count']}`건 | 비대상(정적/문서) `{cs['non_target_static_or_page_events_count']}`건 | 상태확인 `{cs['healthcheck_observed_events_count']}`건 | 정상업무 API `{cs['business_api_observed_events_count']}`건 | 결측 `{cs['missing_request_id_count']}`건 | 중복 `{cs['duplicate_request_id_count']}`건 | 일치 `{cs['matched_business_request_ids_count']}/{cs['unique_business_request_ids_count']}` (`{cs['business_request_id_match_ratio']}`)",
+        f"- **메서드·경로·응답 상태 대조:** 일치 {cs['audit_fields_matched_count']}건, "
+        f"불일치 {cs['audit_fields_mismatch_count']}건, 확인 불가 {cs['audit_fields_unverified_count']}건",
         f"- **SQLite 감사 로그 구분:** 총 `{cs['sqlite_total_audit_events_count']}`건 (상태확인 `{cs['sqlite_healthcheck_audit_events_count']}`건 / 정상업무 `{cs['sqlite_business_audit_events_count']}`건), 개인정보 제거 대조 산출물 감사 `{audit_corr['privacy_audit_passed']}`",
         "",
         "## 4. 초기화 계보 일치 및 재현성 (P1-1)",
@@ -726,22 +716,27 @@ def run_stack_a_v43_normal_pilot(
         f"- 종료 후 헬스체크 중단: `{not health_after_stop}`, 임시 자원 정리: `{db_cleaned_up}`",
         "",
     ]
-    (run_dir / "report.md").write_text("\n".join(report_lines), encoding="utf-8")
+    write_protected_run(
+        run_dir, manifest=manifest, result=result, report="\n".join(report_lines),
+        groups={None: (all_bundles, audit_corr)},
+    )
 
     return {"run_dir": str(run_dir), "result": result}
 
 
-if __name__ == "__main__":
+def main() -> int:
     out = run_stack_a_v43_normal_pilot()
-    print(
-        json.dumps(
-            {
-                "run_dir": out["run_dir"],
-                "overall_passed": out["result"]["normal_business_completeness"]["overall_passed"],
-                "all_bundles_protected": out["result"]["data_contract_consistency"]["all_bundles_protected"],
-                "reset_reproducible": out["result"]["reset_reproducibility"]["reset_matches_initial_deterministically"],
-            },
-            ensure_ascii=False,
-            indent=2,
-        )
-    )
+    result = load_run_result(out["run_dir"])
+    print(json.dumps({
+        "run_dir": out["run_dir"],
+        "overall_passed": result["overall_passed"],
+        "business_passed": result["normal_business_completeness"]["overall_passed"],
+        "failed_gates": result["verification_gate"]["failed_gates"],
+        "all_bundles_protected": result["data_contract_consistency"]["all_bundles_protected"],
+        "reset_reproducible": result["reset_reproducibility"]["reset_matches_initial_deterministically"],
+    }, ensure_ascii=False, indent=2))
+    return 0 if result["overall_passed"] else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -27,6 +27,8 @@ import httpx
 
 from vsai.web.observation_model import (
     AuthSessionState,
+    BrowserHealthCounts,
+    BrowserStorageCounts,
     CookieSecurityFlags,
     NetworkInitiatorKind,
     NormalizedApplicationState,
@@ -372,6 +374,32 @@ class HttpxObservationCollector(ObservationCollectorAdapter):
         )
 
 
+class _BrowserHealthCounter:
+    """Count event types only. Never read message text, arguments or exceptions."""
+
+    def __init__(self) -> None:
+        self.warnings = 0
+        self.errors = 0
+        self.page_errors = 0
+
+    def on_console(self, message: Any) -> None:
+        kind = message.type
+        if kind == "warning":
+            self.warnings += 1
+        elif kind == "error":
+            self.errors += 1
+
+    def on_page_error(self, _error: Any) -> None:
+        self.page_errors += 1
+
+    def snapshot(self) -> BrowserHealthCounts:
+        return BrowserHealthCounts(
+            console_warnings=self.warnings,
+            console_errors=self.errors,
+            uncaught_page_errors=self.page_errors,
+        )
+
+
 class PlaywrightObservationCollector(ObservationCollectorAdapter):
     """Playwright(Chromium) 기반 브라우저 관측 수집기 — 동일 NormalizedObservationBundle 계약 출력."""
 
@@ -411,6 +439,9 @@ class PlaywrightObservationCollector(ObservationCollectorAdapter):
             browser = p.chromium.launch(headless=self._headless)
             context = browser.new_context()
             page = context.new_page()
+            health = _BrowserHealthCounter()
+            page.on("console", health.on_console)
+            page.on("pageerror", health.on_page_error)
 
             def _on_request(req: Any) -> None:
                 req_start_ts[id(req)] = time.perf_counter()
@@ -522,8 +553,18 @@ class PlaywrightObservationCollector(ObservationCollectorAdapter):
 
             def _snapshot_state(step_label: str, auth_state: AuthSessionState, basis: str) -> None:
                 route_path = urlsplit(page.url).path or "/"
-                ls_keys: list[str] = page.evaluate("() => Object.keys(window.localStorage)")
-                ss_keys: list[str] = page.evaluate("() => Object.keys(window.sessionStorage)")
+                # Names can contain user data. Count inside the browser so neither
+                # names nor values cross into Python, even before serialization.
+                storage_counts = BrowserStorageCounts.model_validate(page.evaluate("""() => {
+                    const size = name => {
+                        try { return window[name].length; }
+                        catch (error) {
+                            if (error.name === 'SecurityError') return null;
+                            throw error;
+                        }
+                    };
+                    return {local: size('localStorage'), session: size('sessionStorage')};
+                }"""))
                 form_ids: list[str] = page.evaluate(
                     "() => Array.from(document.querySelectorAll('form')).map((f, i) => f.getAttribute('data-testid') || f.getAttribute('action') || ('form_' + i))"
                 )
@@ -563,8 +604,7 @@ class PlaywrightObservationCollector(ObservationCollectorAdapter):
                         auth_state_basis=f"{step_label}: {basis}",
                         visible_form_actions=tuple(sorted(set(form_ids))),
                         visible_api_endpoints=tuple(sorted(observed_api_paths)),
-                        local_storage_key_names=tuple(sorted(ls_keys)),
-                        session_storage_key_names=tuple(sorted(ss_keys)),
+                        storage_counts=storage_counts,
                         cookie_flags=ck_flags,
                     )
                 )
@@ -590,5 +630,6 @@ class PlaywrightObservationCollector(ObservationCollectorAdapter):
             collected_at_utc=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             network_events=tuple(events),
             application_states=tuple(app_states),
+            browser_health=health.snapshot(),
             unmeasured_cost_notes=("browser_gpu_and_chromium_subprocess_rss_not_included_in_python_rusage",),
         )

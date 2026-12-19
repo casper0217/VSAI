@@ -101,6 +101,13 @@ def verify_local(result: dict, raw: list, audit: dict) -> None:
     contract = result["data_contract_consistency"]
     _require(isinstance(raw, list) and _count(contract, "bundles_count") == len(raw) > 0)
     bundles = [_bundle(b, a) for b, a in zip(raw, contract["bundle_audits"], strict=True)]
+    # This single-domain report contains at most one Chromium workflow.
+    browser = [b for b in bundles if b.collector_kind == "playwright_cdp"]
+    _require(len(browser) <= 1)
+    health_snapshot = browser[0].browser_health if browser else None
+    workflow = result.get("normal_business_completeness", {}).get("playwright_react_spa", {})
+    _require(_same(workflow.get("browser_health"),
+                   health_snapshot.model_dump(mode="json") if health_snapshot is not None else None))
     counts = audit["summary"]
     _require(audit["privacy_audit_passed"] is True and audit["privacy_audit_issues"] == [])
     _require(contract["all_bundles_protected"] is True and contract["audit_correlation_privacy_passed"] is True)
@@ -109,6 +116,10 @@ def verify_local(result: dict, raw: list, audit: dict) -> None:
     _require(_count(counts, "total_observed_events_count") == sum(len(b.network_events) for b in bundles))
     api = ((b, e) for b in bundles for e in b.network_events if e.request.canonical_path.startswith("/api/"))
     seen, matched = set(), set()
+    fields = Counter()
+    measured = "audit_event_match_passed" in result["verification_gate"]["gates"]
+    field_keys = ("audit_fields_matched_count", "audit_fields_mismatch_count", "audit_fields_unverified_count")
+    _require(all((key in counts) == measured for key in field_keys))
     business = missing = health = actor_mismatches = unknown_actors = 0
     for (bundle, event), row in zip(api, audit["sanitized_records"], strict=True):
         request, response = event.request, event.response
@@ -121,6 +132,16 @@ def verify_local(result: dict, raw: list, audit: dict) -> None:
         found = row["matched_in_sqlite_audit"]
         _require(type(found) is bool and found == (row["sqlite_audit_actor_role_id"] is not None))
         _require((row["record_kind"] == "healthcheck") == (request.canonical_path == "/api/health"))
+        _require(("audit_fields_match" in row) == measured)
+        if measured:
+            match = row["audit_fields_match"]
+            _require(match is None or type(match) is bool)
+            if row["record_kind"] == "healthcheck" or not found:
+                _require(match is None)
+            elif not _count(counts, "sqlite_duplicate_request_id_count"):
+                _require(match is not None)
+            if row["record_kind"] != "healthcheck":
+                fields[match] += 1
         if row["record_kind"] == "healthcheck":
             health += 1
             continue
@@ -157,6 +178,12 @@ def verify_local(result: dict, raw: list, audit: dict) -> None:
               "request_id_no_duplicates_both_sides", "observed_actor_accuracy_passed",
               "reset_and_runtime_metadata_consistent"} <= gates.keys())
     _require(gates["request_id_integrity_passed"] is (bool(seen) and not missing and seen == matched))
+    if measured:
+        for key, value in zip(field_keys, (True, False, None), strict=True):
+            _require(_count(counts, key) == fields[value])
+        event_passed = business > 0 and fields[True] == business
+        _require(gates["audit_event_match_passed"] is event_passed)
+        _require(("audit_event_mismatch_or_unverified" in gate["failed_gates"]) == (not event_passed))
     passed = all(gates.values())
     if passed:
         _require(not actor_mismatches and not unknown_actors
